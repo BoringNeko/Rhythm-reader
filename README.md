@@ -152,3 +152,7 @@ npm run build:portable
 ## 许可
 
 本项目采用 GPL-3.0 协议开源，见 [LICENSE](LICENSE)；第三方组件许可声明见 [THIRD_PARTY_NOTICES.txt](THIRD_PARTY_NOTICES.txt)。
+
+## 补充
+
+项目使用 Gemini + chatGPT 完成
