@@ -1,0 +1,16 @@
+{
+  "name": "rhythm-reader",
+  "version": "1.0.0",
+  "private": true,
+  "license": "GPL-3.0-only",
+  "scripts": {
+    "start": "node service/src/index.js",
+    "build:worker": "node scripts/build-worker.js",
+    "build:portable": "node scripts/build-portable.js",
+    "test": "node --test \"plugins/**/*.test.js\" \"service/**/*.test.js\" \"scripts/**/*.test.js\"",
+    "replay": "node plugins/phigros/replay.js",
+    "desktop:dev": "npm --prefix desktop run dev",
+    "desktop:typecheck": "npm --prefix desktop run typecheck",
+    "desktop:build": "npm --prefix desktop run build"
+  }
+}

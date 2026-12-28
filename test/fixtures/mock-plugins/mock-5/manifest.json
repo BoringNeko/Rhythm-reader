@@ -1,0 +1,24 @@
+{
+  "id": "mock-5",
+  "name": "模拟 5 判定",
+  "version": "0.4.0",
+  "protocolVersion": 1,
+  "icon": "science",
+  "modes": ["standard"],
+  "platforms": ["win32-x64"],
+  "inputs": ["wgc"],
+  "roi": [],
+  "judgements": [
+    { "id": "perfect", "name": "Perfect", "order": 1, "color": "gold" },
+    { "id": "great", "name": "Great", "order": 2, "color": "purple" },
+    { "id": "good", "name": "Good", "order": 3, "color": "blue" },
+    { "id": "bad", "name": "Bad", "order": 4, "color": "error" },
+    { "id": "miss", "name": "Miss", "order": 5, "color": "neutral" }
+  ],
+  "statuses": ["AP", "FC", "PLAYING"],
+  "capabilities": {
+    "score": true, "combo": true, "maxCombo": true, "progress": true,
+    "settlement": false, "catalog": false
+  },
+  "settings": {}
+}

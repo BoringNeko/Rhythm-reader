@@ -1,0 +1,25 @@
+{
+  "id": "mock-6",
+  "name": "模拟 6 判定",
+  "version": "0.4.0",
+  "protocolVersion": 1,
+  "icon": "science",
+  "modes": ["standard"],
+  "platforms": ["win32-x64"],
+  "inputs": ["wgc"],
+  "roi": [],
+  "judgements": [
+    { "id": "max", "name": "MAX", "order": 1, "color": "cyan" },
+    { "id": "300", "name": "300", "order": 2, "color": "gold" },
+    { "id": "200", "name": "200", "order": 3, "color": "blue" },
+    { "id": "100", "name": "100", "order": 4, "color": "purple" },
+    { "id": "50", "name": "50", "order": 5, "color": "neutral" },
+    { "id": "miss", "name": "Miss", "order": 6, "color": "error" }
+  ],
+  "statuses": ["PFC", "FC", "PLAYING"],
+  "capabilities": {
+    "score": true, "combo": true, "maxCombo": true, "progress": true,
+    "settlement": false, "catalog": false
+  },
+  "settings": {}
+}

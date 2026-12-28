@@ -1,0 +1,35 @@
+# Runtime data and build outputs
+/data/
+/dist/
+/plugins/phigros/bin/
+/node_modules/
+/desktop/node_modules/
+/desktop/dist/
+/desktop/src-tauri/target/
+/desktop/src-tauri/gen/
+
+# Local AI agent config and internal planning
+/AGENTS.md
+/projec.md
+/.agents/
+
+# Environment, logs, and temporary files
+.env
+.env.*
+*.log
+*.tmp
+*.bak
+*.pdb
+
+# Local recordings and replay artifacts
+*.mp4
+*.mkv
+*.jsonl
+
+# Editor and OS files
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store
+

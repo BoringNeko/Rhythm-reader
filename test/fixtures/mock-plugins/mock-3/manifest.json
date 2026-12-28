@@ -1,0 +1,22 @@
+{
+  "id": "mock-3",
+  "name": "模拟 3 判定",
+  "version": "0.4.0",
+  "protocolVersion": 1,
+  "icon": "science",
+  "modes": ["standard"],
+  "platforms": ["win32-x64"],
+  "inputs": ["wgc"],
+  "roi": [],
+  "judgements": [
+    { "id": "pure", "name": "Pure", "order": 1, "color": "purple" },
+    { "id": "far", "name": "Far", "order": 2, "color": "blue" },
+    { "id": "lost", "name": "Lost", "order": 3, "color": "error" }
+  ],
+  "statuses": ["PM", "FR", "PLAYING"],
+  "capabilities": {
+    "score": true, "combo": true, "maxCombo": true, "progress": true,
+    "settlement": false, "catalog": false
+  },
+  "settings": {}
+}
