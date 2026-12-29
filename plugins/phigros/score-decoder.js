@@ -8,7 +8,8 @@ const GOOD = 117;
 const MAX_COMBO = 20;
 const MAX_HITS = 32;
 const TABLE_LIMIT = (MAX_HITS + 1) * GOOD;
-const initial = { perfect: 0, good: 0, peak: 0, tail: 0, units: 0 };
+const GOOD_BURST = 6;
+const WINDOW_SIZE = 6;
 const steps = new Map();
 for (let hits = 1; hits <= MAX_HITS; hits++) {
   for (let good = 0; good <= hits; good++) {
@@ -166,21 +167,33 @@ function* gapCandidates(prev, delta, combo, notes) {
   }
 }
 
+// A combo larger than the entire interval must continue the last known
+// streak. Apply this across intermediate frames without combo OCR, too.
+function fitsStreak(candidate, anchor, combo) {
+  if (!combo) return true;
+  const hits = candidate.perfect + candidate.good;
+  if (combo > candidate.tail || (combo < candidate.peak && combo + candidate.peak > hits)) return false;
+  if (!anchor.combo) return true;
+  return anchor.candidates.some(prev => {
+    const added = hits - prev.perfect - prev.good;
+    if (added < 0 || prev.perfect > candidate.perfect || prev.good > candidate.good || prev.peak > candidate.peak) return false;
+    return combo <= added || (combo === anchor.combo + added && candidate.peak === Math.max(prev.peak, combo));
+  });
+}
+
 // Rank display candidates by the recent scoring mix. Never feed this
 // choice back into exact decoding, combo filtering or AP/FC detection.
 function closestMix(candidates, prev) {
   const hits = prev.perfect + prev.good;
-  const rate = hits ? (prev.good + 1) / (hits + 5) : 0;
+  const rate = (prev.good + 1) / (hits + 5);
   let best = null, bestError = Infinity;
   for (const candidate of candidates) {
     const p = candidate.perfect - prev.perfect;
     const g = candidate.good - prev.good;
     const growth = candidate.peak - prev.peak;
     if (p < 0 || g < 0 || growth < 0) continue;
-    // Joining mid-song has no observed mix. Prefer the fewest Goods,
-    // then the highest compatible peak, until real deltas are available.
-    const error = hits ? Math.abs(g - rate * (p + g)) + growth * 0.25 : g;
-    if (error < bestError || (!hits && error === bestError && candidate.peak > best.peak)) {
+    const error = Math.abs(g - rate * (p + g)) + growth * 0.25;
+    if (error < bestError) {
       bestError = error;
       best = candidate;
     }
@@ -192,11 +205,20 @@ class ScoreDecoder {
   constructor() {
     this.history = [];
     this.notes = 0;
-    this.anchors = [];
+    this.trustedAnchors = [];
+    this.pending = [];
+    this.synced = null;
+    this.frame = 0;
+    this.ambiguousSince = null;
     this.display = null;
   }
 
+  get anchors() {
+    return this.trustedAnchors.concat(this.pending);
+  }
+
   observe(score, combo, notes) {
+    this.frame++;
     const prev = this.history.at(-1);
     if (!prev || prev.score !== score) this.history.push({ score, combo });
     else if (combo != null) prev.combo = combo;
@@ -204,7 +226,10 @@ class ScoreDecoder {
     if (notes !== this.notes) {
       this.notes = notes;
       this.display = null;
-      this.anchors = [{ units: 0, candidates: [{ perfect: 0, good: 0, peak: 0, tail: 0 }] }];
+      this.trustedAnchors = [{ units: 0, candidates: [{ perfect: 0, good: 0, peak: 0, tail: 0 }] }];
+      this.pending = [];
+      this.synced = null;
+      this.ambiguousSince = null;
       // Title and difficulty are often acquired several seconds late.
       if (notes >= 50) {
         for (const sample of this.history) this.decode(sample);
@@ -212,27 +237,39 @@ class ScoreDecoder {
     } else if (notes >= 50 && (prev?.score !== score || combo != null)) {
       this.decode({ score, combo });
     }
-    const last = this.anchors.at(-1);
-    if (last?.score === score && last.candidates.length === 1) return last.candidates[0];
+    const last = this.trustedAnchors.at(-1);
+    if (last?.score === score && this.ambiguousSince === null) return last.candidates[0];
     return null;
   }
 
   estimate(units, combo, candidates) {
-    const prev = this.display || initial;
-    if (units < prev.units) return;
+    const anchor = this.trustedAnchors.at(-1);
+    this.display = null;
+    // A mid-song reading without a prior, or a very long gap, gives no
+    // defensible scoring mix. Bound enumeration as well as extrapolation.
+    const delta = units - anchor.units;
+    if (!anchor.score || delta <= 0 || delta > MAX_HITS * PERFECT * 2 || candidates.length > 64) return;
+    const prev = anchor.candidates[0];
     const counts = candidates.length
-      ? closestMix(candidates, prev) || closestMix(candidates, initial)
-      : closestMix(gapCandidates(prev, units - prev.units, combo, this.notes), prev);
-    if (counts) this.display = { ...counts, units };
+      ? closestMix(candidates, prev)
+      : closestMix(gapCandidates(prev, delta, combo, this.notes), prev);
+    if (counts && counts.good - prev.good < GOOD_BURST) this.display = { ...counts, units };
   }
 
   canAdvance(score, combo, comboVisible = false) {
     if (this.notes < 50 || this.notes > 4500) return true;
     const units = scoreUnits(score, this.notes);
     if (units === null) return false;
-    const last = this.anchors.at(-1);
-    if (!last) return true;
+    const trusted = this.trustedAnchors.at(-1);
+    if (!trusted) return true;
+    const pending = this.pending.findLast(a => a.units < units);
+    return (pending && this.canStep(pending, units, combo, comboVisible)) ||
+      this.canStep(trusted, units, combo, comboVisible);
+  }
+
+  canStep(last, units, combo, comboVisible) {
     const delta = units - last.units;
+    if (delta === 0) return true;
     // A score on the rounding grid still needs at least one hit and
     // its first peak bonus. The zero anchor carries no combo evidence.
     if (!last.score && delta < TABLE_LIMIT) return advance(last, units, this.notes, combo).length > 0;
@@ -253,6 +290,12 @@ class ScoreDecoder {
     // streak. This also covers a single OCR digit imitating ten Goods.
     if (comboVisible && !combo && last.candidates.every(c => c.tail === c.peak && c.tail >= 3) &&
         increments.every(step => step.peak < step.perfect + step.good)) return false;
+    if (increments.every(step => step.good >= GOOD_BURST)) {
+      // A missing HUD can only produce a provisional reading. A visible
+      // but inconsistent streak rules the step out before it reaches OCR history.
+      if (comboVisible && !combo) return false;
+      return advance(last, units, this.notes, combo).some(c => fitsStreak(c, this.synced || last, combo));
+    }
     if (increments.length > 1) return advance(last, units, this.notes, combo).length > 0;
 
     // A damaged score can land exactly on a different valid step, e.g.
@@ -275,7 +318,9 @@ class ScoreDecoder {
     if (notes < 50) return { peak: Math.floor(score / 150) + 5, tail: Infinity };
     const units = (score + scoreTolerance(score)) * notes / UNIT;
     const limit = Math.min(notes, Math.floor(units / (GOOD + MAX_COMBO)));
-    const last = this.anchors.at(-1);
+    // A provisional score must not cap a later synchronization that
+    // disproves it. Only an exact anchor can impose a hard combo limit.
+    const last = this.trustedAnchors.at(-1);
     if (this.notes !== notes || !last?.score || units < last.units) return { peak: limit, tail: Infinity };
 
     // A record requires both a hit and a peak bonus. Growing a shorter
@@ -295,49 +340,73 @@ class ScoreDecoder {
   decode({ score, combo }) {
     if (!score || this.notes > 4500) return;
     const units = scoreUnits(score, this.notes);
-    if (units === null) return;
-    // Keep preceding anchors to recover from an isolated OCR spike.
+    if (units === null) {
+      this.display = null;
+      this.ambiguousSince ??= this.frame;
+      return;
+    }
+    const trusted = this.trustedAnchors.at(-1);
+    const prev = trusted.candidates[0];
+    const synced = this.synced?.units <= units ? this.synced : null;
+    const anchors = [trusted, ...this.pending];
     let candidates = [];
-    for (let i = this.anchors.length - 1; i >= 0; i--) {
-      const anchor = this.anchors[i];
-      const repeated = anchor.units === units;
-      candidates = repeated ? anchor.candidates : advance(anchor, units, this.notes, combo);
-      if (!candidates.length && combo && anchor.combo) {
-        candidates = advance(anchor, units, this.notes, null);
-        if (candidates.length) combo = null;
-      }
-      if (candidates.length) {
-        if (repeated && !combo) combo = anchor.combo;
-        this.anchors.length = repeated ? i : i + 1;
+    let source;
+    // A noisy frame must not evict the last exact count. Prefer paths
+    // through recent scores, then retry from the trusted anchor if a
+    // synchronized streak rules out the intervening observations.
+    for (let i = anchors.length - 1; i >= 0; i--) {
+      const anchor = anchors[i];
+      if (anchor.units > units) continue;
+      const next = anchor.units === units ? anchor.candidates : advance(anchor, units, this.notes, combo);
+      const compatible = next.filter(c => fitsStreak(c, synced || anchor, combo));
+      if (compatible.length) {
+        source = anchor;
+        candidates = combo ? compatible.map(c => ({ ...c, tail: combo })) : compatible;
         break;
       }
     }
-    // A synchronized FC can seed a mid-song join or bridge a long gap.
-    if (combo >= 3 && combo <= this.notes) {
-      // Below the maximum, the visible streak must be disjoint from the
-      // earlier run that set the maximum. A clipped digit is ignored if it
-      // contradicts every score path.
-      const compatible = candidates.filter(c => combo <= c.tail &&
-        (combo === c.peak || combo + c.peak <= c.perfect + c.good));
-      if (compatible.length) {
-        // After a break, subsequent hits start from the visible streak.
-        candidates = compatible.map(c => ({ ...c, tail: combo }));
-      } else if (candidates.length) {
-        combo = null;
-      } else {
-        const good = (combo * (PERFECT + MAX_COMBO) - units) / (PERFECT - GOOD);
-        const canContinue = this.anchors.at(-1).candidates.some(c =>
-          c.peak === c.perfect + c.good && c.perfect <= combo - good && c.good <= good);
-        if (canContinue && Number.isInteger(good) && good >= 0 && good <= combo) {
-          candidates.push({ perfect: combo - good, good, peak: combo, tail: combo });
-        }
+    // A previously synchronized streak can bridge a long gap even if
+    // intermediate exact scores had no legible combo of their own.
+    if (!candidates.length && synced && synced !== trusted && units - trusted.units >= TABLE_LIMIT) {
+      candidates = continueStreak(synced, units - synced.units, this.notes, combo).filter(c =>
+        c.perfect >= prev.perfect && c.good >= prev.good && c.peak >= prev.peak && fitsStreak(c, trusted, combo));
+      source = synced;
+    }
+    if (!candidates.length && combo >= 3 && combo <= this.notes) {
+      const good = (combo * (PERFECT + MAX_COMBO) - units) / (PERFECT - GOOD);
+      if (prev.peak === prev.perfect + prev.good && Number.isInteger(good) &&
+          good >= prev.good && combo - good >= prev.perfect) {
+        candidates = [{ perfect: combo - good, good, peak: combo, tail: combo }];
+        source = trusted;
       }
     }
-    if (candidates.length === 1) this.display = { ...candidates[0], units };
-    else this.estimate(units, combo, candidates);
+
+    const candidate = candidates[0];
+    const burst = candidate && candidate.good - prev.good >= GOOD_BURST;
+    // A small post-reset combo alone cannot explain a large Good jump.
+    // Require a matching streak or a further independent scoring step.
+    const added = candidate && candidate.perfect + candidate.good - prev.perfect - prev.good;
+    const corroborated = (combo >= 3 && combo >= added) || (source && source.units > trusted.units &&
+      units > source.units && source.candidates.some(c => candidate.good - c.good >= 0 &&
+        candidate.good - c.good < GOOD_BURST && candidate.perfect >= c.perfect && candidate.peak >= c.peak));
+    const entry = { score, units, candidates, combo };
+    if (candidates.length === 1 && (!burst || corroborated)) {
+      this.display = { ...candidate, units };
+      this.pending = [];
+      this.ambiguousSince = null;
+      if (combo) this.synced = entry;
+      if (trusted.units === units) this.trustedAnchors.pop();
+      this.trustedAnchors.push(entry);
+      if (this.trustedAnchors.length > WINDOW_SIZE) this.trustedAnchors.shift();
+      return;
+    }
+
+    this.ambiguousSince ??= this.frame;
+    this.estimate(units, combo, candidates);
     if (!candidates.length) return;
-    this.anchors.push({ score, units, candidates, combo });
-    if (this.anchors.length > 4) this.anchors.shift();
+    this.pending = this.pending.filter(a => a.units < units && a.units <= source.units);
+    this.pending.push(entry);
+    if (this.pending.length > WINDOW_SIZE) this.pending.shift();
   }
 }
 

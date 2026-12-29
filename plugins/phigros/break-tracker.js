@@ -111,23 +111,44 @@ class BreakTracker {
     this.lastBlank = -Infinity;
     this.lastScoreSeen = -Infinity;
     this.visibleCombo = 0;
+    this.visibleHits = null;
     this.pendingBreak = null;
+    this.unmatchedLoss = null;
+    this.brokenPeak = false;
+    this.lastColoredLine = -Infinity;
   }
 
-  claim(kind, mark) {
-    const approach = this.notes.findApproach(kind, mark);
-    if (!approach) return false;
+  claim(mark, approach, effectKind) {
+    if (approach?.result === 'hit') this.notes.swapHit(approach);
     // An effect can wait for combo confirmation past the inference delay.
     // Replace the previous estimate with the newly confirmed judgement.
-    if (approach.result === 'miss') {
+    if (approach?.result === 'effect') {
+      // A red bar can refine a Tap fade once. The fade already claimed the loss.
+      if (approach.effectKind !== 'fade' || effectKind !== 'bad') return false;
+      this.miss--;
+    } else if (approach?.result === 'miss') {
       this.inferred--;
       this.miss--;
+    } else if (this.consumeLoss(mark.at)) {
+      this.miss--;
     }
-    approach.result = 'effect';
+    if (approach) {
+      this.notes.judge(approach, 'effect');
+      if (approach.kind === TAP) approach.effectKind = effectKind;
+    }
     return true;
   }
 
-  observe(ocr, now, { combo, dropped, scoreVisible, streak, hits, scoreIdle }) {
+  // A reset proves at least one loss, but doesn't identify its lane or
+  // classification. Only one subsequent judgement can take that slot.
+  consumeLoss(at) {
+    const loss = this.unmatchedLoss;
+    if (!loss || at < loss.at - 380 || at > loss.confirmedAt + 650) return false;
+    this.unmatchedLoss = null;
+    return true;
+  }
+
+  observe(ocr, now, { combo, dropped, scoreVisible, streak, hits, peak, white, scoreIdle }) {
     if (!Array.isArray(ocr.badMarks)) return;
     this.available = true;
     const tracking = Array.isArray(ocr.noteMarks);
@@ -167,52 +188,73 @@ class BreakTracker {
     const redOverlap = this.lastRed >= this.lastMark - 100 && this.bad > 0;
     const sameLoss = this.lastMarkHits != null && hits != null && hits >= this.lastMarkHits &&
       hits - this.lastMarkHits <= streak + Number(redOverlap);
-    const unseenDrop = dropped && !sameLoss && now - this.lastBlank > 650;
+    const firstBrokenPeak = hits != null && peak != null && peak < hits && !this.brokenPeak;
+    if (firstBrokenPeak) this.brokenPeak = true;
+    if (ocr.lineColor === 'gold' || ocr.lineColor === 'cyan') this.lastColoredLine = now;
+    const protectedLine = !white && !this.miss && !this.bad && now - this.lastColoredLine <= 250;
+    if (this.visibleCombo && blank && !this.pendingBreak) {
+      this.pendingBreak = { at: now, before: this.visibleCombo, hits: this.visibleHits };
+    }
+    // The score may already have advanced in the first obscured frame.
+    // Only compare against the hit count paired with the last visible HUD.
+    const pending = this.pendingBreak;
+    const added = hits != null && pending?.hits != null ? hits - pending.hits : null;
+    const resumed = pending && combo >= pending.before && (added == null || combo - pending.before === added);
+    const shorter = pending && combo >= 3 && (combo * 2 <= pending.before ||
+      (added != null && combo <= added && combo !== pending.before + added));
+    // Once a new streak has grown, its own interruption is independent
+    // even if an earlier reset is still waiting for a delayed effect.
+    const newStreak = pending && pending.hits != null && this.lastMarkHits != null && pending.hits > this.lastMarkHits;
+    const unseenDrop = (dropped && (!sameLoss || newStreak)) || (firstBrokenPeak && !this.bad && !this.miss) ||
+      shorter || (pending && white && !resumed && !this.bad && !this.miss);
+    if (resumed && !unseenDrop) this.pendingBreak = null;
     if (blank) this.lastBlank = now;
-    const awaitingEffect = this.pendingBreak && now - this.pendingBreak.at <= 240 &&
-      (this.pendingBreak.confirmed || (blank && now > this.pendingBreak.at));
+    const awaitingEffect = this.pendingBreak && blank;
+    if (this.unmatchedLoss && (newStreak || now - this.unmatchedLoss.confirmedAt > 650)) this.unmatchedLoss = null;
     const emptyCombo = !combo && (now - this.lastBlank <= 100 || repeatedLoss);
-    if (unseenDrop || emptyCombo || awaitingEffect) {
-      // Red artwork during a Hold can look like a Bad bar for several
-      // frames. Require an interruption of the combo for either effect.
-      const reds = this.pendingRed.filter(mark => unseenDrop || now - mark.seen <= 250);
-      if (reds.length) {
-        for (const mark of reds) this.claim(TAP, mark);
-        this.bad += reds.length;
-        this.pendingRed = [];
-        this.lastRed = Math.max(...reds.map(mark => mark.at));
+    const interrupted = unseenDrop || emptyCombo || awaitingEffect;
+    // Red artwork can outlive the blank. After the streak returns accept
+    // only a correction of an existing loss, never another interruption.
+    if (interrupted || this.unmatchedLoss || (combo && this.miss)) {
+      this.pendingRed = this.pendingRed.filter(mark => {
+        if (!unseenDrop && now - mark.seen > 250) return false;
+        const approach = this.notes.findApproach(TAP, mark);
+        const correction = approach?.effectKind === 'fade' || (this.inferred &&
+          (approach?.result === 'miss' || approach?.result === 'hit'));
+        if (!interrupted && !this.unmatchedLoss && !correction) return true;
+        if (!this.claim(mark, approach, 'bad')) return false;
+        this.bad++;
+        this.lastRed = Math.max(this.lastRed, mark.at);
         this.lastMark = now;
-      }
+        this.lastMarkHits = hits;
+        return false;
+      });
+    }
+    if (interrupted) {
       this.confirmFades(now, streak, unseenDrop, hits);
       // A release often occurs during hit effects. While scoring, require
       // a fresh interruption so artwork cannot add to a previous loss.
-      const freshLoss = (awaitingEffect || unseenDrop || (blank && this.visibleCombo)) &&
-        this.lastMark < (this.pendingBreak?.at ?? now) - 100;
-      const parallelHold = tracking && blank && hits != null && hits === this.lastMarkHits &&
-        this.holds.some(h => h.counted && now - h.at <= 400);
+      const freshLoss = this.unmatchedLoss || ((awaitingEffect || unseenDrop) && this.lastMark < (this.pendingBreak?.at ?? now) - 100);
       const requireHead = !scoreIdle && !freshLoss;
       // Moving gold lines can fade across lanes just like missed Drags.
       // Before the first loss, require a matching note or a combo break.
       const verifyDrag = tracking && !freshLoss && !this.bad && !this.miss;
-      if (!requireHead || parallelHold) {
-        for (const note of [...this.holds, ...this.drags]) {
-          if (!note.confirmed || note.counted || now - note.seen > 55 || now - note.at > 120) continue;
-          const kind = note.position == null ? HOLD : DRAG;
-          if (requireHead && kind !== HOLD) continue;
-          const approach = this.claim(kind, note);
-          if (requireHead && !approach) continue;
-          // Consume a rejected fragment too. A real loss in another lane
-          // must not make the same fragment eligible on the next frame.
-          note.counted = true;
-          if (kind === DRAG && verifyDrag && !approach) continue;
-          // A moving judgement line can carry the same dim Hold through
-          // several lanes. Separate heads still count independently.
-          if (tracking && kind === HOLD && !approach && this.holds.some(other =>
-            other !== note && other.counted && other.axis === note.axis &&
-            note.at > other.at && note.at - other.seen < 160)) continue;
-          this.miss++;
-          this.lastMark = now;
-        }
+      for (const note of [...this.holds, ...this.drags]) {
+        if (!note.confirmed || note.counted || now - note.seen > 55 || now - note.at > 120) continue;
+        const kind = note.position == null ? HOLD : DRAG;
+        const approach = this.notes.findApproach(kind, note);
+        if (requireHead && !approach) continue;
+        // Reject fragments before claiming a provisional loss. A moving
+        // judgement line can carry one dim rail through several lanes.
+        note.counted = true;
+        if (approach?.result === 'effect') continue;
+        if (kind === DRAG && verifyDrag && !approach) continue;
+        if (tracking && kind === HOLD && !approach && this.holds.some(other =>
+          other !== note && other.counted && other.axis === note.axis &&
+          note.at > other.at && note.at - other.seen < 160)) continue;
+        this.claim(note, approach);
+        this.miss++;
+        this.lastMark = now;
       }
       if (this.lastMark === now) this.lastMarkHits = hits;
     }
@@ -221,43 +263,34 @@ class BreakTracker {
       // Scrolling notes intermittently cover the blank combo area. Look
       // back across frames, but never infer during a stale capture.
       const idle = unscored && (lowHits || now - this.lastBlank <= 300);
-      const missing = this.notes.finish(now, hits, idle, ocr.fieldHeight);
+      const missing = this.notes.finish(now, hits, idle, ocr.fieldHeight, {
+        dropped: unseenDrop, pending: this.pendingBreak && !protectedLine,
+        blank, protectedLine
+      });
       if (missing) {
-        this.miss += missing;
+        for (const track of this.notes.missing) {
+          if (!this.consumeLoss(track.seen)) this.miss++;
+        }
         this.inferred += missing;
         this.lastMark = now;
         this.lastMarkHits = hits;
       }
     }
 
-    // A break with no captured effect (e.g. a released Hold) can only
-    // establish one loss. Give delayed visual evidence time to arrive.
-    if (this.visibleCombo && (blank || unseenDrop) && !this.pendingBreak) {
-      this.pendingBreak = { at: now, before: this.visibleCombo, hits, confirmed: unseenDrop, fromDrop: unseenDrop };
+    if (blank || unseenDrop) this.visibleCombo = 0;
+    if (!blank && combo >= 3) {
+      this.visibleCombo = combo;
+      this.visibleHits = hits;
     }
-    if (blank) this.visibleCombo = 0;
-    else if (combo >= 3) this.visibleCombo = combo;
-    const pending = this.pendingBreak;
-    if (!pending) return;
-    // At low frame rates the empty combo area may be visible only once.
-    // A much shorter streak on return also confirms the interruption.
-    const elapsed = now - pending.at;
-    if (elapsed > 0 && elapsed <= 650 && (blank || dropped || (combo >= 3 && combo * 2 <= pending.before))) {
-      pending.confirmed = true;
-    }
-    // An occluded HUD can be blank for several frames. A recovered
-    // streak longer than the entire gap rules out a reset in that gap.
-    const continued = !pending.fromDrop && !dropped && combo >= pending.before &&
-      hits != null && pending.hits != null && hits >= pending.hits && combo > hits - pending.hits;
-    if (continued || this.lastMark >= pending.at - 380) this.pendingBreak = null;
-    else if (pending.confirmed && elapsed >= 240) {
+    // No timeout alone turns a hidden combo into a Miss. Strong evidence
+    // is irreversible, even when the next streak catches up with the old.
+    if (unseenDrop && this.lastMark !== now) {
       this.miss++;
       this.lastMark = now;
       this.lastMarkHits = hits;
-      this.pendingBreak = null;
-    } else if (elapsed > 650) {
-      this.pendingBreak = null;
+      this.unmatchedLoss = { at: pending?.at ?? now, confirmedAt: now };
     }
+    if (this.lastMark === now) this.pendingBreak = null;
   }
 
   confirmFades(now, streak, unseenDrop, hits) {
@@ -293,7 +326,7 @@ class BreakTracker {
         if (now - mark.at <= 100) waiting.push(mark);
         continue;
       }
-      this.claim(null, mark);
+      if (!this.claim(mark, this.notes.findApproach(null, mark), 'fade')) continue;
       this.miss++;
       this.lastMark = now;
     }
