@@ -172,6 +172,7 @@ body,
   padding: 0;
   height: 100%;
   width: 100%;
+  overflow: hidden !important;
   background: var(--md-sys-color-surface);
   color: var(--md-sys-color-on-surface);
   font-family: var(--md-sys-font-sans);
@@ -180,11 +181,30 @@ body,
   -webkit-font-smoothing: antialiased;
 }
 
-/* Override Vuetify base font */
+/* Override Vuetify base font and prevent root scrollbar */
 .v-application {
   background: var(--md-sys-color-surface) !important;
   color: var(--md-sys-color-on-surface) !important;
   font-family: var(--md-sys-font-sans) !important;
+  height: 100%;
+  overflow: hidden !important;
+}
+
+.v-application__wrap {
+  height: 100%;
+  min-height: 0 !important;
+  overflow: hidden !important;
+}
+
+/* Hide scrollbars visually while preserving wheel, touch, and keyboard scrolling */
+* {
+  scrollbar-width: none;
+}
+
+*::-webkit-scrollbar {
+  display: none;
+  width: 0;
+  height: 0;
 }
 
 /* Material Symbols Outlined */

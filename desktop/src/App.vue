@@ -122,8 +122,8 @@ onBeforeUnmount(() => {
 <style scoped>
 .app-shell {
   display: flex;
-  height: 100vh;
-  width: 100vw;
+  height: 100%;
+  width: 100%;
   overflow: hidden;
   background: var(--md-sys-color-surface);
   color: var(--md-sys-color-on-surface);
