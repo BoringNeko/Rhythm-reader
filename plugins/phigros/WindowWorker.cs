@@ -166,8 +166,19 @@ internal sealed class WindowWorker {
         });
     }
 
-    private void Recognize() {
+    private void Recognize(long hwnd) {
         var hud = new WindowRecognition();
+        using (hud.Vision) {
+            var ready = hud.Vision.Status();
+            ready["ready"] = true;
+            ready["hwnd"] = hwnd;
+            ready["languages"] = OcrEngine.AvailableRecognizerLanguages.Select(lang => lang.LanguageTag).ToArray();
+            Send(ready);
+            ProcessFrames(hud);
+        }
+    }
+
+    private void ProcessFrames(WindowRecognition hud) {
         long lastLine = 0;
         while (true) {
             wake.WaitOne();
@@ -188,11 +199,9 @@ internal sealed class WindowWorker {
         var options = input.Deserialize<CaptureOptions>(Console.ReadLine());
         Configure(options);
         var window = new WindowCapture(options.windowHwnd, options.windowTitle);
-        Send(new { ready = true, hwnd = window.Handle,
-            languages = OcrEngine.AvailableRecognizerLanguages.Select(lang => lang.LanguageTag).ToArray() });
         new Thread(ReadCommands) { IsBackground = true }.Start();
         new Thread(() => {
-            try { Recognize(); }
+            try { Recognize(window.Handle); }
             catch (Exception ex) { Send(new { error = ex.Message }); Environment.Exit(1); }
         }) { IsBackground = true }.Start();
         window.Run(() => targetFps, () => Volatile.Read(ref details) != null, Publish);
@@ -200,6 +209,9 @@ internal sealed class WindowWorker {
 
     [MTAThread]
     public static int Main() {
+#if HAS_OPENCV
+        AppDomain.CurrentDomain.AssemblyResolve += PhiOpenCv.ResolveAssembly;
+#endif
         Console.InputEncoding = new UTF8Encoding(false);
         Console.OutputEncoding = new UTF8Encoding(false);
         var worker = new WindowWorker();

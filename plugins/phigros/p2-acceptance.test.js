@@ -13,7 +13,8 @@ const { parsePhigrosChart, countCompletedAt } = require('./chart-parser');
 const { ChartTimelineSync } = require('./chart-timeline');
 const { PhigrosReader } = require('./reader');
 const { createServer } = require('../../service/src/server');
-const { replaySample, compareReports, summarizeFrames, sampleTrace, videoFrames, loadSamples, modes } = require('./replay-regression');
+const { replaySample, runRegression, compareReports, summarizeFrames, sampleTrace, videoFrames, loadSamples, modes,
+  projectOcrByVision, reportKey, visionModes } = require('./replay-regression');
 const localFetch = globalThis.fetch;
 const cliFile = path.join(__dirname, 'replay-regression.js');
 
@@ -542,6 +543,8 @@ test('P2 CLI：帮助/清单过滤/四档/时间轴实际差异/基线/重复一
   assert.ok(report.results.every(r => r.sampleId === 'one'));
   assert.ok(report.results.some(r => r.chartTimeline && r.frames.some(f => f.chartSynced)));
   assert.ok(report.results.some(r => r.chartTimeline && r.frames.some(f => f.chartLosses > 0)));
+  assert.ok(report.results.some(r => r.chartTimeline && r.frames.some(f =>
+    f.chartSynced && Number.isFinite(f.chartLowerBound) && Number.isFinite(f.chartUpperBound))), '报告记录实际谱面上下界');
   assert.ok(report.results.filter(r => !r.chartTimeline).every(r => r.frames.every(f => !f.chartSynced)));
   assert.equal(report.timelineComparison.comparisons.length, 4);
   assert.ok(report.timelineComparison.comparisons.some(item => item.runChanges.some(change =>
@@ -572,5 +575,170 @@ test('P2 CLI：帮助/清单过滤/四档/时间轴实际差异/基线/重复一
   const old = spawnSync(process.execPath, [path.join(__dirname, 'replay.js'), '--help'], { encoding: 'utf8', windowsHide: true });
   assert.equal(old.status, 0);
   assert.match(old.stdout, /--notes/);
-  assert.equal(loadSamples(path.join(__dirname, 'regression-samples.json')).length, 6);
+  const sampleFile = path.join(__dirname, 'regression-samples.json');
+  const ids = loadSamples(sampleFile).map(sample => sample.id);
+  assert.deepEqual(ids, JSON.parse(fs.readFileSync(sampleFile, 'utf8')).samples.map(sample => sample.id));
+  assert.equal(new Set(ids).size, ids.length, '回放样本 ID 必须唯一');
+  for (const id of ['cthugha-restarts', 'hold-idle', 'ap-motion-1', 'ap-motion-2', 'ap-motion-3', 'good-and-breaks']) {
+    assert.ok(ids.includes(id), '缺少原始回放样本 ' + id);
+  }
+});
+
+test('P2 细化统计：空白段裁至结算，B/M 峰值与实时终值独立于结算', () => {
+  const report = summarizeFrames([
+    frame(0, { score: 0, pgbm: [null, null, null, null] }),
+    frame(100, { pgbm: [10, 0, 1, 2] }),
+    frame(200, { pgbm: [null, 0, 4, 16] }),
+    frame(400, { pgbm: [null, null, 4, 14] }),
+    frame(500, { pgbm: [20, 0, 2, 7], chartSynced: true, chartLosses: 9, chartLowerBound: 8, chartUpperBound: 11 }),
+    frame(600, { phase: 'result', settlementLocked: true, pgbm: [990, 0, 3, 7] })
+  ]);
+  const run = report.runs[0];
+  assert.equal(run.pgBlankMs, 300);
+  assert.deepEqual(run.pgBlankSegments, [[200, 500, 300]]);
+  assert.deepEqual(run.bmStats, { badPeak: 4, badFinal: 2, badRollback: 2, badPeakAtMs: 200,
+    missPeak: 16, missFinal: 7, missRollback: 9, missPeakAtMs: 200 });
+  assert.deepEqual(run.judgementSources, { perfect: 'calculated', good: 'calculated', bad: 'estimated', miss: 'estimated',
+    chartSynced: true, chartLosses: 9, chartLowerBound: 8, chartUpperBound: 11 });
+  assert.equal(report.summary.pgBlankMs, 300);
+  assert.equal(report.summary.bmStats[0].missRollback, 9);
+});
+
+test('P2 细化统计：末帧空白覆盖样本边界，重开不跨局，未知终值不回填', () => {
+  const report = summarizeFrames([frame(0), frame(100, { pgbm: [null, null, 0, 3] }),
+    frame(200, { runIndex: 2, runStartedAt: 10200, score: 0, pgbm: [null, null, null, null] }),
+    frame(300, { runIndex: 2, runStartedAt: 10200, pgbm: [20, 0, null, null] }),
+    frame(400, { runIndex: 2, runStartedAt: 10200, pgbm: [null, 0, null, null] })], { endMs: 500 });
+  assert.deepEqual(report.runs.map(r => r.pgBlankSegments), [[[100, 200, 100]], [[400, 500, 100]]]);
+  assert.equal(report.runs[1].bmStats.badFinal, null);
+  assert.equal(report.runs[1].bmStats.missRollback, null);
+  assert.equal(report.summary.pgBlankMs, 200);
+});
+
+test('P2 细化统计：AP/FC 恢复、未恢复断连和正常 Good 分开记录', () => {
+  const report = summarizeFrames([frame(0), frame(100, { playStatus: 'PLAYING' }), frame(300),
+    frame(400, { playStatus: 'FC', pgbm: [20, 1, 0, 0] }),
+    frame(500, { playStatus: 'PLAYING', pgbm: [20, 1, 0, 1] }),
+    frame(800, { phase: 'result', playStatus: 'PLAYING', settlementLocked: true, pgbm: [995, 1, 0, 4] }),
+    frame(1200, { phase: 'result', settlementLocked: true })]);
+  const run = report.runs[0];
+  assert.deepEqual(run.statusDrops.map(d => [d.fromStatus, d.recoveredStatus, d.durationMs, d.recoveryMs]),
+    [['AP', 'AP', 200, 200], ['FC', null, 300, null]]);
+  assert.equal(run.statusDropCount, 2);
+  assert.equal(run.statusDropTotalMs, 500);
+  assert.equal(report.summary.statusDropTotalMs, 500);
+  const colorDrop = summarizeFrames([frame(0), frame(50, { playStatus: 'FC' }), frame(150)]).runs[0];
+  assert.equal(colorDrop.statusDrops[0].durationMs, 100);
+});
+
+test('P2 检查点：半开窗口、实测值、空白交集、缺帧与中途真值待核对', () => {
+  const run = summarizeFrames([frame(0), frame(100, { pgbm: [null, 0, 1, 16] }),
+    frame(200, { pgbm: [30, 0, 0, 7], score: 30000, combo: 30 }), frame(300)], {
+    checkpoints: [{ id: 'window', startMs: 50, endMs: 250, observed: '原录屏现象', expectation: '恢复' },
+      { id: 'empty', startMs: 301, endMs: 400 }, { id: 'point', timeMs: 200 }] }).runs[0];
+  const [window, empty, point] = run.checkpointEvaluations;
+  assert.equal(window.observed, true);
+  assert.equal(window.observedDescription, '原录屏现象');
+  assert.equal(window.timeMs, 200);
+  assert.equal(window.actualScore, 30000);
+  assert.equal(window.actualCombo, 30);
+  assert.deepEqual(window.actualPgbm, [30, 0, 0, 7]);
+  assert.equal(window.actualStatus, 'AP');
+  assert.equal(window.pgBlankInWindowMs, 100);
+  assert.equal(window.missPeak, 16);
+  assert.equal(window.truthStatus, '待核对');
+  assert.equal(empty.observed, false);
+  assert.equal(empty.actualPgbm, null);
+  assert.equal(point.actualTimeMs, 200);
+});
+
+test('P2 识别器投影：纯函数保留旧字段，逐模块屏蔽且不污染原候选', () => {
+  const ocr = Object.freeze({ scoreText: '0010000', badMarks: [[1, 2]], templateScoreText: '0010000',
+    opencvAvailable: true, opencvScoreText: '0010001', opencvComboConfidence: 0.9,
+    opencvRedCandidates: [], opencvBadMarks: [], opencvFadeMarks: [], opencvLineColor: 'gold',
+    opencvGoldPx: 10, opencvCyanPx: 0, opencvWhitePx: 0 });
+  assert.deepEqual(projectOcrByVision(ocr, 'legacy'), { scoreText: '0010000', badMarks: [[1, 2]], templateScoreText: '0010000' });
+  for (const mode of ['auto', 'opencv']) assert.deepEqual(projectOcrByVision(ocr, mode), ocr);
+  const digits = projectOcrByVision(ocr, 'opencv-digits');
+  assert.equal(digits.opencvScoreText, '0010001');
+  assert.equal(digits.opencvAvailable, true);
+  assert.equal(digits.opencvLineColor, undefined);
+  const effects = projectOcrByVision(ocr, 'opencv-effects');
+  assert.equal(effects.opencvScoreText, undefined);
+  assert.equal(effects.opencvLineColor, 'gold');
+  assert.equal(ocr.opencvScoreText, '0010001');
+  assert.throws(() => projectOcrByVision(ocr, 'invalid'), /识别器/);
+  const old = { sampleId: 's', mode: '60', chartTimeline: false };
+  assert.equal(reportKey(old), 's|60|false');
+  assert.equal(reportKey({ ...old, visionMode: 'auto' }), reportKey(old));
+  assert.equal(reportKey({ ...old, visionMode: 'legacy' }), 's|60|false|legacy');
+});
+
+test('P2 同帧矩阵：透传 visionMode，CLI 2×2、指定多模式、默认基线键兼容', async t => {
+  const dir = directory(t);
+  const file = trace(dir, [0, 100].map(timeMs => ({ timeMs, ocr: { ...hud(), opencvScoreText: '0020001', opencvBadMarks: [] } })));
+  const seen = [];
+  const readerFactory = options => ({ phase: 'playing', runStartedAt: 10000, _processAnalysis(ocr) {
+    seen.push([options.visionMode, ocr.opencvScoreText]);
+    options.onStateUpdate({ phase: 'playing', perfect: 20, good: 0, bad: 0, miss: 0, score: 20000 });
+  }, stop() {} });
+  await replaySample({ id: 's', file }, { dataDir: dir, visionMode: 'legacy', readerFactory });
+  await replaySample({ id: 's', file }, { dataDir: dir, visionMode: 'opencv', readerFactory });
+  assert.deepEqual(seen, [['legacy', undefined], ['legacy', undefined], ['opencv', '0020001'], ['opencv', '0020001']]);
+  const matrix = await runRegression([{ id: 's', file }], { dataDir: dir, fps: ['60'], compareTimeline: true, compareVision: true });
+  assert.equal(matrix.results.length, 4);
+  assert.equal(matrix.timelineComparison.comparisons.length, 2);
+  assert.equal(matrix.visionComparison.comparisons.length, 2);
+  assert.equal(new Set(matrix.results.map(reportKey)).size, 4);
+  assert.ok(matrix.results.every(r => r.input.sha256 === matrix.results[0].input.sha256));
+  const custom = await runRegression([{ id: 's', file }], { dataDir: dir, fps: ['60'], compareVision: true, visionModes: visionModes.slice(1) });
+  assert.equal(custom.visionComparisons.length, 3);
+  const out = path.join(dir, 'matrix.json');
+  const cli = (...extra) => spawnSync(process.execPath, [cliFile, '--input', file, '--fps', '60', '--data-dir', dir, ...extra],
+    { encoding: 'utf8', windowsHide: true });
+  // Reports must be outside the read-only data directory.
+  const dataDir = path.join(dir, 'absent-data');
+  const command = spawnSync(process.execPath, [cliFile, '--input', file, '--fps', '60', '--data-dir', dataDir,
+    '--compare-vision', '--compare-timeline', '--out', out], { encoding: 'utf8', windowsHide: true });
+  assert.ok([0, 1].includes(command.status), command.stderr);
+  assert.equal(JSON.parse(fs.readFileSync(out)).results.length, 4);
+  assert.equal(cli('--vision', 'invalid').status, 2);
+  assert.equal(cli('--compare-vision', '--vision-modes', 'legacy').status, 2);
+});
+
+test('P2 内存裁剪：默认拒绝、MP4 显式透传，JSONL 不接受未裁剪标记', async t => {
+  const dir = directory(t), calls = [], crop = { x: 28, y: 28, w: 1336, h: 832 };
+  const file = save(dir, 'stub.mp4', 'test video transport');
+  const readerFactory = options => ({ phase: 'playing', runStartedAt: 10000, worker: { async call(request) {
+    calls.push(request); return request.cmd === 'open_video' ? { ok: true, durationMs: 100 } : { ok: true };
+  } }, analysisOptions: () => ({}), _processAnalysis() { options.onStateUpdate({ phase: 'playing', perfect: 1 }); }, stop() {} });
+  await assert.rejects(replaySample({ file, crop }, { dataDir: dir, readerFactory }), /裁剪/);
+  await replaySample({ file, crop }, { dataDir: dir, readerFactory, allowInlineCrop: true });
+  assert.ok(calls.filter(c => c.cmd === 'analyze_video').every(c => c.crop === crop));
+  const jsonl = trace(dir, [{ timeMs: 0, ocr: hud() }]);
+  await assert.rejects(replaySample({ file: jsonl, crop }, { dataDir: dir, allowInlineCrop: true }), /裁剪/);
+});
+
+test('P2 已抽取帧相位：30 FPS JSONL 保留原 60 FPS 序号，不再错误减半', async t => {
+  const dir = directory(t);
+  const file = trace(dir, Array.from({ length: 30 }, (_, i) => ({ timeMs: i * 1000 / 30, sourceFrameIndex: i * 2, sampleFps: 30, ocr: hud() })));
+  assert.equal((await Array.fromAsync(sampleTrace(file, {}, '30-even'))).length, 30);
+  assert.equal((await Array.fromAsync(sampleTrace(file, {}, '30-odd'))).length, 0);
+  assert.equal((await Array.fromAsync(sampleTrace(file, {}, '10'))).length, 10);
+  for (const indices of [[-1], [0.5], [2, 2], [2, 0]]) {
+    const invalid = trace(dir, indices.map((sourceFrameIndex, i) => ({ timeMs: i * 100, sourceFrameIndex, ocr: hud() })), 'invalid-index.jsonl');
+    await assert.rejects(Array.fromAsync(sampleTrace(invalid, {}, '60')), /sourceFrameIndex/);
+  }
+});
+
+test('P2 新增指标对比：P/G 空白和曲中 B/M 高估回撤恶化判为回归', () => {
+  const wrap = frames => ({ results: [{ sampleId: 'metrics', mode: '60', chartTimeline: false,
+    ...summarizeFrames(frames) }] });
+  const base = wrap([frame(0), frame(100, { pgbm: [21, 0, 0, 0] }), frame(200)]);
+  const after = wrap([frame(0), frame(100, { pgbm: [null, null, 4, 16] }), frame(200)]);
+  const comparison = compareReports(base, after);
+  assert.equal(comparison.passed, false);
+  for (const metric of ['pgBlankMs', 'badRollback', 'missRollback']) {
+    assert.ok(comparison.regressions.some(item => item.type === 'worse-' + metric), metric);
+  }
 });

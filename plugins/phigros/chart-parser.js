@@ -11,13 +11,13 @@ function parsePhigrosChart(rawJson, meta = {}) {
   if (!Number.isFinite(offsetSec)) throw new Error('谱面 offset 无效');
   const notes = [];
   let holdCount = 0;
-  for (const line of chart.judgeLineList) {
+  for (const [lineIndex, line] of chart.judgeLineList.entries()) {
     const bpm = Number(line?.bpm);
     if (!Number.isFinite(bpm) || bpm <= 0) throw new Error('判定线 bpm 必须大于 0');
-    for (const side of [line.notesAbove, line.notesBelow]) {
+    for (const [label, side] of [['A', line.notesAbove], ['B', line.notesBelow]]) {
       if (side == null) continue;
       if (!Array.isArray(side)) throw new Error('判定线音符列表无效');
-      for (const note of side) {
+      for (const [rawIndex, note] of side.entries()) {
         if (note?.isFake) continue;
         if (!Number.isFinite(note?.time) || !Number.isInteger(note.type)) throw new Error('音符时间或类型无效');
         const startMs = Math.round((offsetSec + note.time * 1.875 / bpm) * 1000);
@@ -27,18 +27,22 @@ function parsePhigrosChart(rawJson, meta = {}) {
           endMs = Math.round(startMs + holdMs);
           holdCount++;
         }
-        if (!Number.isSafeInteger(startMs) || !Number.isSafeInteger(endMs + 180)) throw new Error('音符时间超出范围');
-        notes.push({ startMs, endMs, type: note.type });
+        if (!Number.isSafeInteger(startMs - 180) || !Number.isSafeInteger(endMs + 180)) throw new Error('音符时间超出范围');
+        notes.push({ id: `${lineIndex}:${label}:${rawIndex}`, startMs, endMs, type: note.type,
+          positionX: Number.isFinite(note.positionX) ? note.positionX : null });
       }
     }
   }
   if (!notes.length) throw new Error('谱面没有有效判定线或音符');
   notes.sort((a, b) => a.endMs - b.endMs);
   return {
-    ...meta, schemaVersion: 1, formatVersion: chart.formatVersion ?? null, offsetSec,
+    ...meta, schemaVersion: 2, formatVersion: chart.formatVersion ?? null, offsetSec,
     totalNotes: notes.length, holdCount, durationMs: notes.at(-1).endMs,
     hitTimesMs: notes.map(n => n.endMs), closeTimesMs: notes.map(n => n.endMs + 180),
-    startTimesMs: notes.map(n => n.startMs), types: notes.map(n => n.type)
+    startTimesMs: notes.map(n => n.startMs), types: notes.map(n => n.type),
+    noteIds: notes.map(n => n.id), positionXs: notes.map(n => n.positionX),
+    noteOpenMs: notes.map(n => n.startMs - 180),
+    openTimesMs: notes.map(n => n.startMs - 180).sort((a, b) => a - b)
   };
 }
 
@@ -52,4 +56,4 @@ function countCompletedAt(closeTimesMs, chartTimeMs) {
   return low;
 }
 
-module.exports = { parsePhigrosChart, countCompletedAt };
+module.exports = { parsePhigrosChart, countCompletedAt, countOpenedAt: countCompletedAt };

@@ -211,7 +211,8 @@ internal sealed class Readback : IDisposable {
                 using (var source = new Bitmap(crop.Width, crop.Height, data.pitch, PixelFormat.Format32bppRgb, start)) {
                     var bounds = new Rectangle(0, 0, crop.Width, crop.Height);
                     if (fullSize) snapshot = source.Clone(bounds, PixelFormat.Format32bppRgb);
-                    if (crop.Width <= HudScaler.Width) return source.Clone(bounds, PixelFormat.Format32bppRgb);
+                    // Keep the same LockBits format on both sides of the scaler threshold.
+                    if (crop.Width <= HudScaler.Width) return source.Clone(bounds, PixelFormat.Format32bppArgb);
                 }
             }
             return scaler.Resize(start, data.pitch, crop);

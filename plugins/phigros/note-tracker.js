@@ -8,6 +8,14 @@ const HOLD_GAP = 360;
 const HOLD_RELEASE = 400;
 const HOLD_TAIL = 2200;
 const HIT_WINDOW = 100;
+const chartTypes = { [TAP]: 1, [DRAG]: 2, [HOLD]: 3, [FLICK]: 4 };
+
+// positionX is in chart units relative to a moving line. Use it only as a
+// tie breaker, never as a hard on-screen coordinate.
+function chartCost(note, x, time) {
+  const distance = note.positionX == null ? 0 : Math.abs(x - (320 + note.positionX * 36));
+  return Math.abs(time - note.startMs) + Math.min(120, distance * 0.35);
+}
 
 function angleGap(a, b) {
   const gap = Math.abs(a - b);
@@ -119,6 +127,71 @@ class NoteTracker {
     this.lastHits = null;
     this.lastHitsAt = -Infinity;
     this.groups = [];
+    this.clearChart();
+  }
+
+  clearChart() {
+    this.chart = null;
+    this.results = new Map();
+    this.effects = new Map();
+    for (const t of this.tracks) {
+      delete t.noteId;
+      delete t.note;
+    }
+  }
+
+  setChart(chart) {
+    this.chart = chart && Number.isFinite(chart.chartTimeMs) && Array.isArray(chart.activeNotes) ? chart : null;
+  }
+
+  bindTracks(now) {
+    if (!this.chart) return;
+    const { activeNotes, chartTimeMs } = this.chart;
+    const occupied = new Set(this.tracks.map(t => t.noteId));
+    const pairs = [];
+    for (const t of this.tracks) {
+      if (t.noteId || t.result || t.full < 2 || t.moves < 2) continue;
+      for (const note of activeNotes) {
+        if (!note.id || occupied.has(note.id) || this.results.has(note.id) || chartTypes[t.kind] !== note.type) continue;
+        const time = chartTimeMs - (now - t.seen);
+        if (time < note.startMs - 180 || time > note.endMs + 180) continue;
+        pairs.push({ t, note, cost: chartCost(note, t.x, time) - Math.min(40, t.forward / 5) });
+      }
+    }
+    pairs.sort((a, b) => a.cost - b.cost);
+    for (const { t, note } of pairs) {
+      if (t.noteId || occupied.has(note.id)) continue;
+      occupied.add(note.id);
+      t.noteId = note.id;
+      t.note = note;
+    }
+  }
+
+  // Effects can outlive their approach. Reuse a bound lane first and
+  // otherwise find the closest compatible slot at the effect's first frame.
+  effectNote(kind, mark, now, approach) {
+    if (!this.chart) return null;
+    if (approach?.note) return approach.note;
+    const time = this.chart.chartTimeMs - (now - mark.at);
+    let best, min = Infinity;
+    for (const note of this.chart.activeNotes) {
+      if (kind ? note.type !== chartTypes[kind] : ![1, 4].includes(note.type)) continue;
+      if (time < note.startMs - 180 || time > note.endMs + 650) continue;
+      const prior = this.effects.get(note.id);
+      // A chart may omit positionX on a chord. Separate simultaneous bars
+      // can take different tied slots. Reuse the same lane on later frames.
+      let cost = chartCost(note, mark.x, time);
+      if (prior && note.positionX == null) {
+        const distance = Math.hypot(prior.x - mark.x, prior.y - mark.y);
+        if (prior.at === mark.at && distance > 53) cost += 1;
+        else if (distance <= 53) cost -= 1;
+      }
+      if (cost < min) {
+        min = cost;
+        best = note;
+      }
+    }
+    return best;
   }
 
   observe(marks, now) {
@@ -154,20 +227,24 @@ class NoteTracker {
       if (point.kind === HOLD) track.holdState = 'approaching';
       this.tracks.push(track);
     }
-    this.tracks = this.tracks.filter(t => now - t.seen <= (t.kind === HOLD ? HOLD_TAIL + 100 : 650));
+    this.tracks = this.tracks.filter(t => now - t.seen <= (t.kind === HOLD ? HOLD_TAIL + 100 : 650) ||
+      (t.kind === HOLD && t.note && this.chart && this.chart.chartTimeMs <= t.note.endMs + 650));
+    this.bindTracks(now);
   }
 
   judge(track, result) {
     track.result = result;
     track.judged = true;
+    if (track.noteId) this.results.set(track.noteId, result);
     if (track.kind === HOLD) track.holdState = result === 'hit' ? 'completed' : 'missed';
   }
 
   // After an ambiguous chord has closed, a delayed effect can identify
   // the other lane as the hit. Transfer the original credit, never mint one.
   unscoredPeer(track) {
-    return track.chord && this.tracks.find(t => (!t.result || t.result === 'miss') &&
-      track.chord.includes(t.id) && Math.abs(t.seen - track.seen) <= HIT_WINDOW);
+    return track?.chord && this.tracks.find(t => (!t.result || t.result === 'miss') &&
+      track.chord.includes(t.id) && (t.note && track.note ? Math.abs(t.note.endMs - track.note.endMs) <= HIT_WINDOW :
+        Math.abs(t.seen - track.seen) <= HIT_WINDOW));
   }
 
   swapHit(track) {
@@ -199,7 +276,8 @@ class NoteTracker {
         distance = Math.abs(axis === 1 ? dx : dy) * 2;
         // The same rail may reappear after its visual effect has expired.
         // A distinct approaching head in this lane takes precedence.
-        if (t.result === 'effect' && distance < 50 && age <= HOLD_TAIL) previousEffect = t;
+        if (t.result === 'effect' && distance < 50 && (age <= HOLD_TAIL ||
+            (t.note && this.chart && this.chart.chartTimeMs <= t.note.endMs + 500))) previousEffect = t;
       }
       const maxAge = kind === HOLD ? (late ? HOLD_TAIL : HOLD_RELEASE) : (late ? 480 : 135);
       if (age < -35 || age > maxAge) continue;
@@ -223,10 +301,16 @@ class NoteTracker {
     if (delta > 0) {
       const window = Math.min(500, Math.max(HIT_WINDOW, now - this.lastHitsAt));
       const tracks = this.tracks.filter(t => {
+        if (t.noteId && this.results.has(t.noteId)) return false;
+        if (t.note && this.chart) {
+          const offset = this.chart.chartTimeMs - t.note.endMs;
+          if (offset < -180 || offset > window + 180) return false;
+          if (t.kind === HOLD && t.waitingTail) return !t.result;
+        }
         const limit = t.kind === HOLD ? (t.waitingTail ? HOLD_TAIL : HOLD_RELEASE) : window;
         return !t.result && now - t.seen <= limit && t.moves >= 2 && t.full >= 2 && inField(t, height);
       });
-      if (tracks.length) this.groups.push({ at: now, tracks, hits: delta, assigned: 0 });
+      if (tracks.length) this.groups.push({ at: now, time: this.chart?.chartTimeMs, tracks, hits: delta, assigned: 0 });
     }
     if (hits != null) {
       this.lastHits = hits;
@@ -235,12 +319,13 @@ class NoteTracker {
     // Reserve hits until effects and continued motion distinguish the
     // members of a chord. A live Hold never consumes a Tap's score.
     for (const group of this.groups) {
-      const candidates = group.tracks.filter(t => !t.result && t.seen <= group.at + 50);
+      const candidates = group.tracks.filter(t => !t.result && !this.results.has(t.noteId) && t.seen <= group.at + 50);
       // A key already absent in the scoring frame precedes one still
       // approaching in the same lane, even at one frame of separation.
-      const cost = t => Math.abs(t.seen - group.at) + (t.seen >= group.at ? HIT_WINDOW : 0) -
+      const cost = t => (t.note && group.time != null ? Math.abs(t.note.endMs - group.time) :
+        Math.abs(t.seen - group.at) + (t.seen >= group.at ? HIT_WINDOW : 0) + (t.kind === HOLD ? HOLD_GAP : 0)) -
         Math.min(25, t.moves + t.forward / 20);
-      candidates.sort((a, b) => Number(a.kind === HOLD) - Number(b.kind === HOLD) || cost(a) - cost(b));
+      candidates.sort((a, b) => cost(a) - cost(b));
       for (const t of candidates) {
         if (group.assigned === group.hits) break;
         if (now - t.seen < (t.kind === HOLD ? HOLD_GAP : 130)) break;
@@ -259,6 +344,7 @@ class NoteTracker {
     this.missing = [];
     for (const t of this.tracks) {
       if (t.result) continue;
+      if (this.results.has(t.noteId)) continue;
       const age = now - t.seen;
       const hold = t.kind === HOLD;
       if (dropped && age <= (hold ? HOLD_RELEASE : 160)) t.interrupted = true;
@@ -269,7 +355,9 @@ class NoteTracker {
         t.holdState = 'suspected_release';
         t.waitingTail = protectedLine || (!blank && !interrupted && !idle);
       }
-      if (t.waitingTail && !interrupted && age < HOLD_TAIL) continue;
+      if (hold && t.note && this.chart && !interrupted && !idle) {
+        if (this.chart.chartTimeMs < t.note.endMs + 180) continue;
+      } else if (t.waitingTail && !interrupted && age < HOLD_TAIL) continue;
       if (age < (hold ? HOLD_RELEASE : 160)) continue;
       if (hits == null && !idle && age < 500) continue;
       if (this.groups.some(g => g.tracks.includes(t) && t.seen <= g.at + 50)) continue;

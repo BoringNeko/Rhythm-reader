@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { hash } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
-const { parsePhigrosChart, countCompletedAt } = require('./chart-parser');
+const { parsePhigrosChart, countCompletedAt, countOpenedAt } = require('./chart-parser');
 const { createChartStore } = require('./chart-store');
 const { ChartTimelineSync } = require('./chart-timeline');
 const { createPlugin } = require('./index');
@@ -162,7 +162,10 @@ test('P2 sync verifies frame identity, freezes through pause, and reacquires aft
   };
   assert.equal(observe(10100, 100, 1).synced, false);
   assert.equal(observe(10200, 200, 2).synced, true);
-  assert.equal(observe(10380, 380, 2).completedNotes, 2);
+  const position = observe(10380, 380, 2);
+  assert.equal(position.rawCompletedNotes, 2);
+  assert.equal(position.completedNotes, 0);
+  assert.ok(position.marginMs >= 120);
   for (const stale of [{ song: 'Other' }, { difficulty: 'EZ' }, { totalNotes: 99 }, { runStartedAt: 1 }, { now: 10381 }]) {
     assert.deepEqual(sync.getPosition({ ...frame, now: 10380, ...stale }), { synced: false });
   }
@@ -178,16 +181,18 @@ test('P2 sync verifies frame identity, freezes through pause, and reacquires aft
   assert.equal(observe(20200, 580, 2).synced, false);
   observe(20250, 630, 2);
   assert.equal(observe(20300, 680, 2).synced, true);
-  assert.equal(observe(20350, 8000, 2).synced, false);
-  for (let now = 20400; now <= 22000; now += 100) {
-    assert.equal(observe(now, 8000, 2).synced, false);
+  const offset = sync.offsetMs;
+  assert.equal(observe(20350, 8000, 2).chartTimeMs, 730);
+  assert.equal(sync.offsetMs, offset);
+  assert.equal(observe(20400, 780, 2).synced, true);
+  // Four consistent samples spanning 300 ms really can move the clock.
+  for (let now = 20500; now < 20800; now += 100) {
+    assert.equal(observe(now, 5000 + now - 20500, 2).synced, true);
   }
-  for (let now = 22100; now <= 22500; now += 100) {
-    assert.equal(observe(now, 8000 + now - 22000, 2).synced, false);
-  }
-  observe(22600, 2980, 2);
-  observe(22700, 3080, 2);
-  assert.equal(observe(22800, 3180, 2).synced, true);
+  assert.equal(observe(20800, 5300, 2).synced, false);
+  observe(20900, 5400, 2);
+  observe(21000, 5500, 2);
+  assert.equal(observe(21100, 5600, 2).chartTimeMs, 5600);
   sync.resetRun({ preserveChart: true });
   assert.equal(sync.timeline, timeline);
   assert.equal(sync.synced, false);
@@ -230,24 +235,162 @@ test('P2 plugin uses the local timeline in memory, reuses it on retry and honors
   assert.equal(loaded.totalNotes, 1000);
   send(2200);
   assert.equal(send(2300).status, 'AP');
-  const confirmed = send(2350);
+  assert.equal(send(2350).status, 'AP');
+  assert.equal(send(2400).status, 'AP');
+  const confirmed = send(2550);
   assert.equal(confirmed.status, 'PLAYING');
   assert.equal(confirmed.judgements.find(j => j.id === 'miss').value, 1);
   reader.setChartTimelineEnabled(false);
-  const visual = send(2400);
+  const visual = send(2600);
   assert.equal(visual.runId, confirmed.runId);
   assert.equal(visual.status, 'AP');
   assert.equal(visual.judgements.find(j => j.id === 'miss').value, 0);
   reader.setChartTimelineEnabled(true);
-  send(2450);
+  send(2650);
   const reloaded = reader.chartSync.timeline;
   assert.equal(reloaded.key, loaded.key);
-  send(2500, 0);
-  const retry = send(2550, 0);
+  send(2700, 0);
+  const retry = send(2750, 0);
   assert.notEqual(retry.runId, confirmed.runId);
   assert.equal(reader.chartSync.timeline, reloaded);
   assert.equal(reader.chartPosition, null);
   assert.equal(reader.chartSync.synced, false);
   reader.setChartTimelineEnabled(false);
   assert.equal(reader.getChartPosition, undefined);
+});
+
+test('v2 IDs retain original line, side and raw index across fakes and release ordering', () => {
+  const t = parsePhigrosChart({ judgeLineList: [
+    { bpm: 187.5, notesAbove: [{ isFake: 1 }, { type: 3, time: 50, holdTime: 150, positionX: 2.5 }],
+      notesBelow: [{ type: 2, time: 100 }] },
+    { bpm: 187.5, notesAbove: [{ type: 1, time: 100, positionX: -2 }] }
+  ] });
+  assert.equal(t.schemaVersion, 2);
+  assert.deepEqual(t.noteIds, ['0:B:0', '1:A:0', '0:A:1']);
+  assert.deepEqual(t.noteOpenMs, [820, 820, 320]);
+  assert.deepEqual(t.openTimesMs, [320, 820, 820]);
+  assert.deepEqual(t.positionXs, [null, -2, 2.5]);
+  assert.deepEqual([319, 320, 819, 820].map(ms => countOpenedAt(t.openTimesMs, ms)), [0, 1, 1, 3]);
+  assert.deepEqual([2179, 2180].map(ms => countCompletedAt(t.closeTimesMs, ms)), [2, 3]);
+});
+
+test('v1 cache works offline with anonymous slots and upgrades on explicit reimport of the same file', async t => {
+  const dataDir = temporaryDirectory(t);
+  const source = path.join(dataDir, 'IN.json');
+  fs.writeFileSync(source, JSON.stringify({ judgeLineList: [{ bpm: 187.5, notesAbove: [
+    { type: 3, time: 10, holdTime: 30 }, { type: 1, time: 20 }, { type: 1, time: 30 }
+  ] }] }));
+  const query = { songId: 'Demo', difficulty: 'IN', totalNotes: 3 };
+  const store = createChartStore({ dataDir });
+  await store.importLocal(source, query);
+  const old = store.matchTimeline(query);
+  assert.equal(old.schemaVersion, 2);
+  old.schemaVersion = 1;
+  for (const field of ['noteIds', 'openTimesMs', 'positionXs', 'noteOpenMs']) delete old[field];
+  const indexPath = path.join(dataDir, 'charts/index.json');
+  const index = JSON.parse(fs.readFileSync(indexPath));
+  const bytes = Buffer.from(JSON.stringify(old));
+  const file = hash('sha256', bytes) + '.json';
+  Object.assign(index[old.key], { file, bytes: bytes.length });
+  fs.writeFileSync(path.join(dataDir, 'charts/timelines', file), bytes);
+  fs.writeFileSync(indexPath, JSON.stringify(index));
+  const offline = createChartStore({ dataDir });
+  const loaded = offline.matchTimeline(query);
+  assert.deepEqual(loaded.openTimesMs, [-80, 20, 120]);
+  assert.equal(loaded.noteIds, null);
+  const sync = new ChartTimelineSync();
+  sync.loadChart(loaded);
+  assert.equal(sync.activeNotes(150)[0].id, null);
+  assert.equal((await offline.importLocal(source, query)).imported, 1);
+  assert.deepEqual(offline.matchTimeline(query).noteIds, ['0:A:1', '0:A:2', '0:A:0']);
+});
+
+test('P1 Hold opens at the head once and closes at release plus the clock margin', () => {
+  const timeline = parsePhigrosChart({ judgeLineList: [{ bpm: 187.5, notesAbove: [
+    { type: 3, time: 80, holdTime: 270, positionX: -2 }, { type: 1, time: 100 }
+  ] }] }, { songId: 'Hold', difficulty: 'IN' });
+  const sync = new ChartTimelineSync();
+  sync.loadChart(timeline);
+  const frame = { song: 'Hold', difficulty: 'IN', totalNotes: 2, runStartedAt: 10000 };
+  function sample(ms) {
+    const now = frame.runStartedAt + ms;
+    sync.observe({ ...frame, now, hasProgressBar: true, progressRatio: ms / 5000, durationSec: 5, hits: 0 });
+    return sync.getPosition({ ...frame, now });
+  }
+  sample(50);
+  sample(100);
+  assert.equal(sample(150).openedNotes, 0);
+  const head = sample(200);
+  assert.deepEqual([head.openedNotes, head.completedNotes, head.lowerBound, head.upperBound], [1, 0, 0, 1]);
+  assert.equal(sample(350).activeNotes[0].id, '0:A:0');
+  const middle = sample(1400);
+  assert.deepEqual([middle.openedNotes, middle.completedNotes, middle.activeNotes.at(-1).type], [2, 1, 3]);
+  sample(2700);
+  const tail = sample(3680);
+  assert.deepEqual([tail.rawCompletedNotes, tail.completedNotes], [2, 1]);
+  assert.equal(sample(3800).completedNotes, 2);
+});
+
+test('P1 clock survives null hits, freezes repeated pixels and invalidates a physically impossible count', () => {
+  const sync = new ChartTimelineSync();
+  sync.loadChart(parsePhigrosChart(chart(100), { songId: 'Song', difficulty: 'IN' }));
+  const frame = { song: 'Song', difficulty: 'IN', totalNotes: 100, runStartedAt: 10000 };
+  function observe(ms, hits, bar = ms) {
+    const now = frame.runStartedAt + ms;
+    sync.observe({ ...frame, now, hits, hasProgressBar: true, progressRatio: bar / 10000 });
+    return sync.getPosition({ ...frame, now });
+  }
+  observe(100, 1);
+  observe(200, 2);
+  const unknown = observe(300, null);
+  assert.deepEqual([unknown.synced, unknown.boundsValid, unknown.chartTimeMs], [true, false, 300]);
+  assert.deepEqual([sync.lastTrustedHits, sync.unresolvedSince], [2, 10300]);
+  assert.equal(observe(400, null).chartTimeMs, 400);
+  assert.equal(observe(500, 5).boundsValid, true);
+  assert.deepEqual([sync.lastTrustedHits, sync.unresolvedSince], [5, null]);
+  assert.equal(observe(600, 5, 500).chartTimeMs, 500);
+  assert.equal(observe(650, 5, 500).stationary, true);
+  assert.equal(observe(700, 5).barMoving, true);
+  assert.equal(observe(1250, 5, 700).chartTimeMs, 700);
+  assert.equal(observe(1750, 5, 700).synced, false);
+  sync.observe({ ...frame, now: 11800, hits: 95, scoreChanged: false, hasProgressBar: true, progressRatio: 0.08 });
+  assert.equal(sync.getPosition({ ...frame, now: 11800 }).boundsValid, false);
+  assert.equal(sync.lastTrustedHits, 5);
+});
+
+test('P1 a strip behind already scored notes cannot prevent relocking on successive hits', () => {
+  const sync = new ChartTimelineSync();
+  sync.loadChart(parsePhigrosChart(chart(100), { songId: 'Song', difficulty: 'IN' }));
+  const frame = { song: 'Song', difficulty: 'IN', totalNotes: 100, runStartedAt: 10000 };
+  function observe(hits, progressRatio) {
+    const now = frame.runStartedAt + hits * 100;
+    sync.observe({ ...frame, now, hits, combo: hits, hasProgressBar: true, progressRatio });
+    return sync.getPosition({ ...frame, now });
+  }
+  observe(90, 0.9);
+  assert.equal(observe(91, 0.91).synced, true);
+  sync.onPause(19150);
+  assert.equal(observe(92, 0.15).synced, false);
+  assert.equal(observe(93, 0.16).chartTimeMs, 9300);
+});
+
+test('P1 a covered progress strip cannot displace a close hit or freeze the last releases', () => {
+  const sync = new ChartTimelineSync();
+  sync.loadChart(parsePhigrosChart(chart(100), { songId: 'Song', difficulty: 'IN' }));
+  const frame = { song: 'Song', difficulty: 'IN', totalNotes: 100, runStartedAt: 10000 };
+  function observe(ms, hits, progressRatio) {
+    const now = frame.runStartedAt + ms;
+    sync.observe({ ...frame, now, hits, combo: hits, hasProgressBar: progressRatio != null, progressRatio });
+    return sync.getPosition({ ...frame, now });
+  }
+  observe(9300, 93, 0.93);
+  assert.equal(observe(9400, 94, 0.94).synced, true);
+  assert.equal(observe(9450, 94, 0.16).chartTimeMs, 9450);
+  assert.equal(observe(9460, 94, 0.94).chartTimeMs, 9460);
+  assert.equal(observe(9500, 95, 0.16).chartTimeMs, 9500);
+  for (let ms = 9600; ms <= 11000; ms += 100) {
+    const position = observe(ms, 95, ms < 10000 ? 0.95 : null);
+    assert.ok(Math.abs(position.chartTimeMs - ms) <= 5);
+    if (ms >= 10400) assert.deepEqual([position.completedNotes, position.lowerBound, position.upperBound], [100, 5, 5]);
+  }
 });

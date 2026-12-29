@@ -245,7 +245,7 @@ public static class PhiVisionFast {
     }
 
     private static byte[][] _hudDigitTemplates;
-    private static byte[][] GetHudDigitTemplates() {
+    internal static byte[][] GetHudDigitTemplates() {
         if (_hudDigitTemplates != null) return _hudDigitTemplates;
         var result = new byte[10][];
         for (int d = 0; d < 10; d++) result[d] = RenderHudDigit(d);

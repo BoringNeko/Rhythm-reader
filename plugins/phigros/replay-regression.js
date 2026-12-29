@@ -11,6 +11,7 @@ const { createChartStore } = require('./chart-store');
 const { attachChartTimeline } = require('./index');
 
 const modes = ['60', '30-even', '30-odd', '10'];
+const visionModes = ['auto', 'legacy', 'opencv', 'opencv-digits', 'opencv-effects'];
 const fields = ['perfect', 'good', 'bad', 'miss'];
 const epoch = 10000;
 const usage = `用法：node plugins/phigros/replay-regression.js [选项]
@@ -21,6 +22,10 @@ const usage = `用法：node plugins/phigros/replay-regression.js [选项]
   --chart-timeline     开启只读本地谱面时间轴（默认关闭）
   --no-chart-timeline  关闭时间轴
   --compare-timeline   同一输入分别关闭、开启时间轴并比较
+  --vision <mode>      auto,legacy,opencv,opencv-digits,opencv-effects
+  --compare-vision     同帧比较 legacy 与 opencv，可与时间轴对照组合
+  --vision-modes <列表> 指定对照识别器（默认 legacy,opencv）
+  --allow-inline-crop  允许 MP4 按清单 crop 在内存中只读裁剪
   --baseline <file>    与已有 JSON 报告比较
   --data-dir <dir>     只读曲库和谱面缓存目录
   --out <file>         保存完整 JSON 报告（禁止写入 data-dir）
@@ -28,7 +33,7 @@ const usage = `用法：node plugins/phigros/replay-regression.js [选项]
 清单支持 baseDir、samples，每项包含 id、file、startMs、endMs、notes、
 samplingRates、expected、expectedRuns、expectedRestartsMs、annotations。
 时间段为 [startMs,endMs)，抽帧以输入的原始 60 FPS 帧序号为基准。
-非空 crop 是待裁剪标记：请先提供仅含游戏客户区的副本，并置 crop 为 null。
+非空 crop 默认拒绝；MP4 可显式使用 --allow-inline-crop 只读内存裁剪。
 未知真值标为“待核对”；10 FPS 仅检查容错。报告不代表 WGC 实机性能。
 退出码：0 完成且对比通过；1 检测到回归；2 输入或执行错误。`;
 
@@ -36,6 +41,18 @@ function selected(index, mode) {
   if (!modes.includes(mode)) throw new Error('采样模式应为 ' + modes.join(','));
   return mode === '60' || (mode === '30-even' ? index % 2 === 0 :
     mode === '30-odd' ? index % 2 === 1 : index % 6 === 0);
+}
+
+function projectOcrByVision(ocr, visionMode = 'auto') {
+  if (!visionModes.includes(visionMode)) throw new Error('识别器模式应为 ' + visionModes.join(','));
+  return Object.fromEntries(Object.entries(ocr).filter(([key]) => {
+    if (!/^opencv/i.test(key) || visionMode === 'auto' || visionMode === 'opencv') return true;
+    if (visionMode === 'legacy') return false;
+    // Availability and timing fields describe the extractor, not candidates.
+    const digits = /^opencv(?:Score|Combo)/i.test(key);
+    const effects = /^opencv(?:Red|Bad|Fade|Line|Gold|Cyan|White)/i.test(key);
+    return visionMode === 'opencv-digits' ? !effects : !digits;
+  }));
 }
 
 function bounds(sample) {
@@ -49,7 +66,7 @@ function bounds(sample) {
 async function* traceFrames(file) {
   const input = fs.createReadStream(file, 'utf8');
   const lines = readline.createInterface({ input, crlfDelay: Infinity });
-  let lastMs = -1, index = 0;
+  let lastMs = -1, lastSourceIndex = -1, index = 0;
   try {
     for await (const line of lines) {
       if (!line.trim()) continue;
@@ -59,7 +76,12 @@ async function* traceFrames(file) {
         throw new Error('采集记录需要严格递增的非负 timeMs 和 ocr 对象');
       }
       lastMs = frame.timeMs;
-      yield { timeMs: frame.timeMs, ocr: frame.ocr, index: index++ };
+      if (frame.sourceFrameIndex != null && (!Number.isSafeInteger(frame.sourceFrameIndex) || frame.sourceFrameIndex <= lastSourceIndex)) {
+        throw new Error('sourceFrameIndex 需要严格递增的非负原始 60 FPS 帧序号');
+      }
+      lastSourceIndex = frame.sourceFrameIndex ?? index;
+      yield { timeMs: frame.timeMs, ocr: frame.ocr, index: frame.sourceFrameIndex ?? index, sampleFps: frame.sampleFps };
+      index++;
     }
   } finally { lines.close(); input.destroy(); }
 }
@@ -85,7 +107,8 @@ async function* sampleTrace(file, sample, mode) {
   }
 }
 
-async function* videoFrames(reader, sample, mode) {
+async function* videoFrames(reader, sample, mode, { allowInlineCrop = false } = {}) {
+  if (sample.crop != null && !allowInlineCrop) throw new Error('样本尚未裁剪，请先提供游戏客户区副本');
   const video = await reader.worker.call({ cmd: 'open_video', path: sample.file }, 30000);
   if (!video.ok || !(video.durationMs > 0)) throw new Error(video.error || '无法读取视频时长');
   const { startMs, endMs } = bounds(sample);
@@ -93,7 +116,8 @@ async function* videoFrames(reader, sample, mode) {
     if (!selected(index, mode)) continue;
     const timeMs = Math.floor(index * 1000 / 60);
     const opts = reader.analysisOptions(epoch + timeMs);
-    const ocr = await reader.worker.call({ cmd: 'analyze_video', timeMs, opts }, 30000);
+    const ocr = await reader.worker.call({ cmd: 'analyze_video', timeMs, opts,
+      ...(sample.crop != null ? { crop: sample.crop } : {}) }, 30000);
     if (!ocr.ok) throw new Error(`${timeMs} ms 取帧失败：${ocr.error}`);
     yield { index, timeMs, ocr };
   }
@@ -129,7 +153,85 @@ function deviation(live, truth) {
 
 function liveValue(frame) {
   return { timeMs: frame.timeMs, score: frame.score, combo: frame.combo, pgbm: [...frame.pgbm],
-    source: frame.judgesSource, playStatus: frame.playStatus };
+    source: frame.judgesSource, playStatus: frame.playStatus, judgementSources: judgementSources(frame) };
+}
+
+function judgementSources(frame) {
+  const sources = Object.fromEntries(fields.map((key, i) => {
+    const explicit = frame.judgeSources?.[key] ?? frame.judgementSources?.[key];
+    const source = frame.pgbm[i] == null ? 'unknown' : explicit ?? (frame.settlementLocked ? 'confirmed' :
+      frame.judgesSource === 'score_delta' ? (i < 2 ? 'calculated' : 'estimated') :
+        ['direct', 'calculated', 'confirmed', 'estimated'].includes(frame.judgesSource) ? frame.judgesSource :
+          frame.judgesSource === 'live_estimate' ? 'estimated' : 'unknown');
+    return [key, source];
+  }));
+  return { ...sources, ...Object.fromEntries(['chartSynced', 'chartLosses', 'chartLowerBound', 'chartUpperBound']
+    .map(key => [key, frame[key] ?? (key === 'chartSynced' ? false : null)])) };
+}
+
+function runMetrics(run, frames, sample, endBoundaryMs = run.endMs) {
+  let active = false;
+  const segments = [];
+  const playing = frames.filter(f => f.phase === 'playing' && !f.settlementLocked);
+  for (let i = 0; i < frames.length; i++) {
+    const frame = frames[i];
+    if (frame.phase !== 'playing' || frame.settlementLocked) continue;
+    if (frame.liveValid !== false && (frame.score > 0 || frame.pgbm.slice(0, 2).some(n => n > 0))) active = true;
+    if (!active || frame.pgbm.slice(0, 2).every(Number.isFinite)) continue;
+    const endMs = frames[i + 1]?.timeMs ?? endBoundaryMs;
+    if (endMs <= frame.timeMs) continue;
+    const last = segments.at(-1);
+    if (last && last[1] === frame.timeMs) { last[1] = endMs; last[2] = endMs - last[0]; }
+    else segments.push([frame.timeMs, endMs, endMs - frame.timeMs]);
+  }
+  run.pgBlankSegments = segments;
+  run.pgBlankMs = segments.reduce((sum, segment) => sum + segment[2], 0);
+  run.bmStats = {};
+  for (const [name, index] of [['bad', 2], ['miss', 3]]) {
+    const known = playing.filter(f => Number.isFinite(f.pgbm[index]));
+    const peak = known.reduce((best, f) => best == null || f.pgbm[index] > best.pgbm[index] ? f : best, null);
+    const final = run.lastLive?.pgbm[index] ?? null;
+    Object.assign(run.bmStats, { [name + 'Peak']: peak?.pgbm[index] ?? null,
+      [name + 'Final']: final, [name + 'Rollback']: peak && final != null ? Math.max(0, peak.pgbm[index] - final) : null,
+      [name + 'PeakAtMs']: peak?.timeMs ?? null });
+  }
+  run.judgementSources = run.lastLive?.judgementSources ?? null;
+  run.statusDrops = [];
+  let protectedFrame = null, drop = null;
+  const finishDrop = (recovered, toMs = recovered?.timeMs ?? endBoundaryMs) => {
+    run.statusDrops.push({ timeMs: drop.frame.timeMs, fromStatus: drop.before.playStatus,
+      toStatus: drop.frame.playStatus, recoveredStatus: recovered?.playStatus ?? null,
+      durationMs: toMs - drop.frame.timeMs, recoveryMs: recovered ? toMs - drop.frame.timeMs : null,
+      truthStatus: '待核对', minimalReproWindow: [drop.before.timeMs, toMs] });
+    drop = null;
+  };
+  for (const frame of frames) {
+    if (frame.settlementLocked || frame.phase === 'result') { if (drop) finishDrop(null, frame.timeMs); break; }
+    if (['AP', 'FC'].includes(frame.playStatus)) {
+      if (drop && (frame.playStatus === drop.before.playStatus || frame.playStatus === 'AP' || drop.frame.playStatus !== 'FC')) finishDrop(frame);
+      if (!drop && protectedFrame?.playStatus === 'AP' && frame.playStatus === 'FC' && !(frame.pgbm[1] > 0)) {
+        drop = { before: protectedFrame, frame };
+      }
+      protectedFrame = frame;
+    } else if (protectedFrame && !drop) drop = { before: protectedFrame, frame };
+  }
+  if (drop) finishDrop(null);
+  run.statusDropCount = run.statusDrops.length;
+  run.statusDropTotalMs = run.statusDrops.reduce((sum, event) => sum + event.durationMs, 0);
+  run.checkpointEvaluations = (sample.checkpoints ?? []).filter(cp => cp.runIndex == null || cp.runIndex === run.runIndex).map(cp => {
+    const from = cp.startMs ?? cp.timeMs, to = cp.endMs ?? cp.timeMs;
+    if (!Number.isFinite(from) || !Number.isFinite(to) || to < from) throw new Error('checkpoints 需要有效的 timeMs 或 startMs/endMs');
+    const inWindow = frames.filter(f => f.timeMs >= from && (from === to ? f.timeMs === to : f.timeMs < to));
+    const actual = inWindow.at(-1);
+    return { ...cp, observedDescription: cp.observed ?? null, timeMs: cp.timeMs ?? actual?.timeMs ?? from,
+      observed: Boolean(actual), frameCount: inWindow.length, actualTimeMs: actual?.timeMs ?? null,
+      actualScore: actual?.score ?? null, actualCombo: actual?.combo ?? null, actualPgbm: actual ? [...actual.pgbm] : null,
+      actualStatus: actual?.playStatus ?? null, judgementSources: actual ? judgementSources(actual) : null,
+      pgBlankInWindowMs: segments.reduce((sum, [a, b]) => sum + Math.max(0, Math.min(b, to) - Math.max(a, from)), 0),
+      badPeak: inWindow.reduce((peak, f) => f.pgbm[2] == null ? peak : Math.max(peak ?? 0, f.pgbm[2]), null),
+      missPeak: inWindow.reduce((peak, f) => f.pgbm[3] == null ? peak : Math.max(peak ?? 0, f.pgbm[3]), null),
+      truthStatus: cp.truthStatus ?? '待核对' };
+  });
 }
 
 // These are the shortest observed evidence intervals. Stateful reproductions
@@ -226,6 +328,9 @@ function summarizeFrames(frames, sample = {}) {
   if (run && drop) run.pendingDrop = drop;
   anomalies.goodSpikes = anomalies.goodSpikes.filter(event => !event.matchedCombo || event.rollbackMs != null);
   for (const current of runs) {
+    const endBoundaryMs = frames.find(frame => frame.timeMs > current.endMs)?.timeMs ??
+      (Number.isFinite(sample.endMs) && sample.endMs >= current.endMs ? sample.endMs : current.endMs);
+    runMetrics(current, runFrames.get(current.runIndex), sample, endBoundaryMs);
     const counted = runFrames.get(current.runIndex).filter(frame => frame.incSong);
     for (const frame of counted.slice(1)) {
       anomalies.runCountIssues.push(issue('duplicate-run-count', current, counted[0].timeMs, frame.timeMs));
@@ -270,15 +375,29 @@ function summarizeFrames(frames, sample = {}) {
   for (const event of restarts) if (!event.oldJudgementsCleared || !event.apRestored || !event.chartPreserved) {
     anomalies.runCountIssues.push({ ...event, type: 'restart-state', runIndex: event.toRunIndex });
   }
-  return { runs, restarts, anomalies, minimalReproWindow: Object.entries(anomalies).flatMap(([kind, list]) =>
+  const summary = { pgBlankMs: runs.reduce((sum, current) => sum + current.pgBlankMs, 0),
+    pgBlankSegments: runs.flatMap(current => current.pgBlankSegments.map(segment => ({ runIndex: current.runIndex, segment }))),
+    statusDropCount: runs.reduce((sum, current) => sum + current.statusDropCount, 0),
+    statusDropTotalMs: runs.reduce((sum, current) => sum + current.statusDropTotalMs, 0),
+    statusDrops: runs.flatMap(current => current.statusDrops.map(event => ({ runIndex: current.runIndex, ...event }))),
+    bmStats: runs.map(current => ({ runIndex: current.runIndex, ...current.bmStats })),
+    judgementSources: runs.map(current => ({ runIndex: current.runIndex, ...current.judgementSources })),
+    checkpointEvaluations: runs.flatMap(current => current.checkpointEvaluations.map(cp => ({ runIndex: current.runIndex, ...cp }))) };
+  return { runs, restarts, anomalies, summary, minimalReproWindow: Object.entries(anomalies).flatMap(([kind, list]) =>
     list.map(event => ({ kind, runIndex: event.runIndex, timeMs: event.timeMs, window: event.minimalReproWindow,
       replayStartMs: event.replayStartMs ?? sample.startMs ?? 0 }))) };
 }
 
 async function replaySample(sample, { mode = '60', dataDir = path.resolve(__dirname, '../../data'),
-  chartTimeline = false, readerFactory = options => new PhigrosReader(options) } = {}) {
+  chartTimeline = false, visionMode = 'auto', allowInlineCrop = false,
+  readerFactory = options => new PhigrosReader(options) } = {}) {
   selected(0, mode); bounds(sample);
-  if (sample.crop != null) throw new Error('样本 ' + sample.id + ' 尚未裁剪，请提供游戏客户区副本并将 crop 置为 null');
+  projectOcrByVision({}, visionMode);
+  const ext = path.extname(sample.file).toLowerCase();
+  if (!['.jsonl', '.mp4'].includes(ext)) throw new Error('输入必须为 JSONL 或 MP4');
+  if (sample.crop != null && !(allowInlineCrop && ext === '.mp4')) {
+    throw new Error('样本 ' + sample.id + ' 尚未裁剪，请提供游戏客户区副本并将 crop 置为 null');
+  }
   if (sample.notes != null && (!Number.isInteger(sample.notes) || sample.notes < 50 || sample.notes > 4500)) {
     throw new Error('样本 notes 应为 50 至 4500 的整数或 null');
   }
@@ -286,7 +405,7 @@ async function replaySample(sample, { mode = '60', dataDir = path.resolve(__dirn
   let latest = null, emitted = false, runIndex = 0, priorRun = null, resultOnlyStart = null;
   const catalog = localCatalog(dataDir);
   const inputSha256 = sample.inputSha256 ?? await fingerprint(sample.file);
-  const reader = readerFactory({ runtimeDir: path.join(dataDir, 'runtime'), catalog, fixedTotalNotes: sample.notes ?? 0,
+  const reader = readerFactory({ runtimeDir: path.join(dataDir, 'runtime'), catalog, fixedTotalNotes: sample.notes ?? 0, visionMode,
     onStateUpdate: update => { latest = update; emitted = true; },
     onRhythmTick: update => { latest = update; emitted = true; } });
   try {
@@ -295,10 +414,18 @@ async function replaySample(sample, { mode = '60', dataDir = path.resolve(__dirn
       const store = createChartStore({ dataDir, catalog });
       attachChartTimeline(reader, Object.freeze({ matchTimeline: store.matchTimeline }));
     }
-    const ext = path.extname(sample.file).toLowerCase();
-    if (!['.jsonl', '.mp4'].includes(ext)) throw new Error('输入必须为 JSONL 或 MP4');
-    const stream = ext === '.jsonl' ? sampleTrace(sample.file, sample, mode) : videoFrames(reader, sample, mode);
-    for await (const { timeMs, ocr } of stream) {
+    let chartBounds = null;
+    if (chartTimeline && typeof reader.getChartPosition === 'function') {
+      const lookup = reader.getChartPosition.bind(reader);
+      reader.getChartPosition = options => {
+        const position = lookup(options);
+        chartBounds = position == null ? null : { ...position, observedAt: options.now };
+        return position;
+      };
+    }
+    const stream = ext === '.jsonl' ? sampleTrace(sample.file, sample, mode) : videoFrames(reader, sample, mode, { allowInlineCrop });
+    for await (const { timeMs, ocr: rawOcr } of stream) {
+      const ocr = projectOcrByVision(rawOcr, visionMode);
       emitted = false;
       reader._processAnalysis(ocr, epoch + timeMs);
       const started = reader.runStartedAt;
@@ -311,20 +438,29 @@ async function replaySample(sample, { mode = '60', dataDir = path.resolve(__dirn
         phase: reader.phase, playStatus: update.playStatus ?? null, score: update.score ?? null, combo: update.combo ?? null,
         liveValid: emitted && update.phase === 'playing', incSong: emitted && Boolean(update.incSong),
         pgbm: fields.map(key => update[key] ?? null), judgesSource: update.judgesSource ?? 'unknown',
+        judgeSources: update.judgeSources ?? update.judgementSources ?? Object.fromEntries((update.judgements ?? []).map(j => [j.id, j.source])),
         chartSynced: reader.chartSync?.synced ?? false, chartLosses: reader.chartPosition?.losses ?? null,
+        chartLowerBound: reader.chartBounds?.lower ?? reader.chartPosition?.lowerBound ??
+          (chartBounds?.observedAt === epoch + timeMs ? chartBounds.lowerBound : null) ?? null,
+        chartUpperBound: reader.chartBounds?.upper ?? reader.chartPosition?.upperBound ??
+          (chartBounds?.observedAt === epoch + timeMs ? chartBounds.upperBound : null) ?? null,
         judgementEvidence: Object.fromEntries(['badMarks', 'fadeMarks'].map(key => [key,
           Array.isArray(ocr[key]) ? ocr[key].filter(point => Array.isArray(point) && point.every(Number.isFinite)) : []])),
         settlementLocked: Boolean(reader.settlementLocked),
         song: { title: reader.lockedTitle || null, difficulty: reader.lockedDiff || null, notes: reader.lockedTotalNotes || null } });
     }
     if (!frames.length) throw new Error('输入时间段没有可分析的帧');
-    return { sampleId: sample.id ?? path.basename(sample.file), mode, chartTimeline,
+    return { sampleId: sample.id ?? path.basename(sample.file), mode, chartTimeline, visionMode,
       input: { file: sample.file, sha256: inputSha256, startMs: sample.startMs ?? 0, endMs: sample.endMs ?? null, crop: sample.crop ?? null },
       annotations: sample.annotations ?? [], frameCount: frames.length, frames, ...summarizeFrames(frames, sample) };
   } finally { reader.stop(); }
 }
 
-function reportKey(result) { return [result.sampleId, result.mode, result.chartTimeline].join('|'); }
+function reportKey(result) {
+  const key = [result.sampleId, result.mode, result.chartTimeline];
+  if (result.visionMode && result.visionMode !== 'auto') key.push(result.visionMode);
+  return key.join('|');
+}
 function compareReports(baselineReport, candidateReport) {
   if (!Array.isArray(baselineReport.results) || !baselineReport.results.length || !Array.isArray(candidateReport.results)) {
     throw new Error('基线和候选报告需要非空 results 基线数组');
@@ -362,6 +498,16 @@ function compareReports(baselineReport, candidateReport) {
       if (old.settlement && !isDeepStrictEqual(old.settlement.pgbm, current.settlement?.pgbm)) {
         add('settlement-changed', { runIndex: old.runIndex, before: old.settlement, after: current.settlement });
       }
+      for (const metric of ['pgBlankMs']) {
+        if (Number.isFinite(old[metric]) && current[metric] > old[metric]) {
+          add('worse-' + metric, { runIndex: old.runIndex, before: old[metric], after: current[metric] });
+        }
+      }
+      for (const metric of ['badRollback', 'missRollback']) {
+        if (Number.isFinite(old.bmStats?.[metric]) && current.bmStats?.[metric] > old.bmStats[metric]) {
+          add('worse-' + metric, { runIndex: old.runIndex, before: old.bmStats[metric], after: current.bmStats[metric] });
+        }
+      }
     }
     for (const kind of Object.keys(before.anomalies)) {
       const available = [...before.anomalies[kind]];
@@ -398,11 +544,17 @@ async function runRegression(samples, options = {}) {
   if (!samples.length || new Set(samples.map(s => s.id)).size !== samples.length) throw new Error('样本清单为空或 ID 重复');
   const report = { schemaVersion: 1, timing: 'input-sampling-only',
     reproWindowMeaning: '最短观测证据区间；状态复现须从 replayStartMs 预热', results: [] };
+  const requestedVision = options.visionModes ?? (options.compareVision ? ['legacy', 'opencv'] : [options.visionMode ?? 'auto']);
+  if (!Array.isArray(requestedVision) || !requestedVision.length || new Set(requestedVision).size !== requestedVision.length ||
+      requestedVision.some(mode => !visionModes.includes(mode))) throw new Error('visionModes 需要不重复的 ' + visionModes.join(','));
+  if (options.compareVision && requestedVision.length < 2) throw new Error('识别器对照至少需要两个模式');
   for (const sample of samples) {
     const inputSha256 = await fingerprint(sample.file);
     for (const mode of options.fps ?? sample.samplingRates ?? modes) {
-      for (const chartTimeline of options.compareTimeline ? [false, true] : [options.chartTimeline ?? false]) {
-        report.results.push(await replaySample({ ...sample, inputSha256 }, { ...options, mode, chartTimeline }));
+      for (const visionMode of requestedVision) {
+        for (const chartTimeline of options.compareTimeline ? [false, true] : [options.chartTimeline ?? false]) {
+          report.results.push(await replaySample({ ...sample, inputSha256 }, { ...options, mode, chartTimeline, visionMode }));
+        }
       }
     }
   }
@@ -411,6 +563,15 @@ async function runRegression(samples, options = {}) {
     const after = report.results.filter(r => r.chartTimeline).map(r => ({ ...r, chartTimeline: false }));
     report.timelineComparison = compareReports({ results: before }, { results: after });
   }
+  if (options.compareVision) {
+    const before = report.results.filter(r => r.visionMode === requestedVision[0]);
+    report.visionComparisons = requestedVision.slice(1).map(visionMode => ({ fromVision: requestedVision[0], toVision: visionMode,
+      ...compareReports({ results: before }, { results: report.results.filter(r => r.visionMode === visionMode)
+        .map(r => ({ ...r, visionMode: requestedVision[0] })) }) }));
+    report.visionComparison = report.visionComparisons[0];
+  }
+  report.summary = report.results.map(r => ({ sampleId: r.sampleId, mode: r.mode, chartTimeline: r.chartTimeline,
+    visionMode: r.visionMode, ...r.summary }));
   return report;
 }
 
@@ -431,6 +592,8 @@ async function main(args = process.argv.slice(2)) {
     help: { type: 'boolean' }, input: { type: 'string' }, manifest: { type: 'string' },
     sample: { type: 'string', multiple: true }, fps: { type: 'string' }, baseline: { type: 'string' },
     'chart-timeline': { type: 'boolean' }, 'compare-timeline': { type: 'boolean' },
+    vision: { type: 'string' }, 'compare-vision': { type: 'boolean' }, 'vision-modes': { type: 'string' },
+    'allow-inline-crop': { type: 'boolean' },
     'data-dir': { type: 'string' }, out: { type: 'string' }
   } });
   if (values.help) { console.log(usage); return 0; }
@@ -459,16 +622,17 @@ async function main(args = process.argv.slice(2)) {
     }
   }
   const report = await runRegression(chosen, { fps, dataDir, chartTimeline: values['chart-timeline'],
-    compareTimeline: values['compare-timeline'] });
+    compareTimeline: values['compare-timeline'], visionMode: values.vision, compareVision: values['compare-vision'],
+    visionModes: values['vision-modes']?.split(','), allowInlineCrop: values['allow-inline-crop'] });
   if (values.baseline) report.baselineComparison = compareReports(JSON.parse(fs.readFileSync(values.baseline, 'utf8')), report);
   const json = JSON.stringify(report, null, 2) + '\n';
   if (out) fs.writeFileSync(out, json);
   else process.stdout.write(json);
-  return [report.baselineComparison, report.timelineComparison].some(c => c && !c.passed) ? 1 : 0;
+  return [report.baselineComparison, report.timelineComparison, ...(report.visionComparisons ?? [])].some(c => c && !c.passed) ? 1 : 0;
 }
 
-module.exports = { modes, selected, traceFrames, sampleTrace, videoFrames, summarizeFrames, deviation,
-  replaySample, runRegression, compareReports, loadSamples, main };
+module.exports = { modes, visionModes, selected, projectOcrByVision, traceFrames, sampleTrace, videoFrames, summarizeFrames, deviation,
+  replaySample, runRegression, compareReports, reportKey, loadSamples, main };
 if (require.main === module) main().then(code => { process.exitCode = code; }).catch(error => {
   console.error(error.message); process.exitCode = 2;
 });

@@ -1,6 +1,6 @@
 {
   "name": "rhythm-reader",
-  "version": "1.1.0-dev",
+  "version": "1.5.0-dev",
   "private": true,
   "license": "GPL-3.0-only",
   "scripts": {

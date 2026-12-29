@@ -31,8 +31,8 @@ async function compileWorker() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'phigros-wgc-'));
   const exe = path.join(dir, 'WindowWorker.exe');
   const cleanup = () => {
-    try { fs.unlinkSync(exe); } catch {}
-    try { fs.rmdirSync(dir); } catch {}
+    if (path.dirname(dir) !== path.resolve(os.tmpdir()) || !path.basename(dir).startsWith('phigros-wgc-')) return;
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 }); } catch {}
   };
   try {
     await buildWorker({ outFile: exe });

@@ -181,6 +181,24 @@ function fitsStreak(candidate, anchor, combo) {
   });
 }
 
+// Use the same rounding grid for OCR ranking and for replaying a disputed
+// step. A visible full streak can also bridge a gap beyond the step table.
+function exactStep(anchor, units, notes, combo) {
+  if (units == null || units < anchor.units) return [];
+  const next = units === anchor.units ? anchor.candidates : advance(anchor, units, notes, combo);
+  const matches = next.filter(c => fitsStreak(c, anchor, combo));
+  if (matches.length || !combo || combo > notes || units - anchor.units < TABLE_LIMIT) return matches;
+  const good = (combo * (PERFECT + MAX_COMBO) - units) / (PERFECT - GOOD);
+  if (!Number.isInteger(good) || good < 0 || good > combo) return [];
+  const fc = { perfect: combo - good, good, peak: combo, tail: combo };
+  return anchor.candidates.some(c => c.peak === c.perfect + c.good && c.good <= good && c.perfect <= fc.perfect)
+    ? [fc] : [];
+}
+
+function origin() {
+  return { units: 0, candidates: [{ perfect: 0, good: 0, peak: 0, tail: 0 }] };
+}
+
 // Rank display candidates by the recent scoring mix. Never feed this
 // choice back into exact decoding, combo filtering or AP/FC detection.
 function closestMix(candidates, prev) {
@@ -209,6 +227,7 @@ class ScoreDecoder {
     this.pending = [];
     this.synced = null;
     this.frame = 0;
+    this.recovery = null;
     this.ambiguousSince = null;
     this.display = null;
   }
@@ -217,16 +236,22 @@ class ScoreDecoder {
     return this.trustedAnchors.concat(this.pending);
   }
 
-  observe(score, combo, notes) {
+  observe(score, combo, notes, { lineColor, at } = {}) {
     this.frame++;
+    const sample = { score, combo, lineColor, at };
+    if (notes === this.notes && this.tryRecovery(sample)) {
+      const last = this.trustedAnchors.at(-1);
+      return last.score === score ? last.candidates[0] : null;
+    }
     const prev = this.history.at(-1);
-    if (!prev || prev.score !== score) this.history.push({ score, combo });
+    if (!prev || prev.score !== score) this.history.push(sample);
     else if (combo != null) prev.combo = combo;
 
     if (notes !== this.notes) {
       this.notes = notes;
       this.display = null;
-      this.trustedAnchors = [{ units: 0, candidates: [{ perfect: 0, good: 0, peak: 0, tail: 0 }] }];
+      this.trustedAnchors = [origin()];
+      this.recovery = null;
       this.pending = [];
       this.synced = null;
       this.ambiguousSince = null;
@@ -234,12 +259,84 @@ class ScoreDecoder {
       if (notes >= 50) {
         for (const sample of this.history) this.decode(sample);
       }
-    } else if (notes >= 50 && (prev?.score !== score || combo != null)) {
-      this.decode({ score, combo });
+    } else if (notes >= 50 && (prev?.score !== score || combo != null && combo !== this.trustedAnchors.at(-1)?.combo)) {
+      this.decode(sample);
     }
     const last = this.trustedAnchors.at(-1);
-    if (last?.score === score && this.ambiguousSince === null) return last.candidates[0];
+    if (last?.score === score && this.ambiguousSince === null) {
+      if (lineColor === 'cyan') {
+        last.unverifiedGood = false;
+        this.recovery = null;
+      }
+      return last.candidates[0];
+    }
     return null;
+  }
+
+  // Inspect a score/combo pair without changing the decoder's history.
+  assess(score, combo, notes, visible) {
+    if (notes < 50 || notes > 4500) return null;
+    const units = scoreUnits(score, notes);
+    if (units == null) return { feasible: false };
+    const last = this.notes === notes && this.trustedAnchors.at(-1) || origin();
+    const path = exactStep(last, units, notes, combo);
+    const feasible = this.notes === notes ? this.canAdvance(score, combo, visible) :
+      units >= TABLE_LIMIT || path.length > 0;
+    if (path.length !== 1) return { feasible };
+    return { feasible, exact: true, goodGrowth: path[0].good - last.candidates[0].good, peak: path[0].peak };
+  }
+
+  // Only a second distinct step through the same older anchor may replace
+  // a recent exact reading. Repeated OCR of either value proves nothing.
+  tryRecovery(sample) {
+    const { score, combo, at, lineColor } = sample;
+    const anchors = this.trustedAnchors;
+    const latest = anchors.at(-1);
+    if (!score || anchors.length < 2 || this.notes > 4500 || score === latest.score) return;
+    const units = scoreUnits(score, this.notes);
+    if (units == null) return;
+    const direct = exactStep(latest, units, this.notes, combo);
+    const suspect = latest.unverifiedGood && lineColor === 'gold';
+    if (direct.length && !suspect) {
+      this.recovery = null;
+      return;
+    }
+    const pending = this.recovery;
+    if (pending && pending.latest === latest && (at == null || at - pending.step.at <= 2000)) {
+      const { step, base } = pending;
+      if (score === step.score) return 'waiting';
+      const next = exactStep(step, units, this.notes, combo);
+      if (units > step.units && next.length === 1 && next[0].good - step.candidates[0].good < GOOD_BURST &&
+          (!direct.length || next[0].good < latest.candidates[0].good)) {
+        const count = { ...next[0], tail: combo || next[0].tail };
+        const entry = { ...sample, units, candidates: [count], unverifiedGood: count.good > step.candidates[0].good };
+        anchors.splice(anchors.indexOf(base) + 1, Infinity, step, entry);
+        if (anchors.length > WINDOW_SIZE) anchors.shift();
+        this.history.length = base.score ? this.history.findLastIndex(s => s.score === base.score) + 1 : 0;
+        this.history.push(pending.sample, sample);
+        this.pending = [];
+        this.synced = anchors.findLast(a => a.combo) ?? null;
+        this.display = { ...count, units };
+        this.recovery = null;
+        this.ambiguousSince = null;
+        return 'recovered';
+      }
+    }
+    this.recovery = null;
+    for (let i = anchors.length - 2; i >= 0; i--) {
+      const base = anchors[i];
+      if (units <= base.units) continue;
+      const path = exactStep(base, units, this.notes, combo);
+      if (path.length !== 1 || path[0].good - base.candidates[0].good >= GOOD_BURST) continue;
+      if (direct.length && path[0].good >= latest.candidates[0].good) continue;
+      // A confirmed Good (cyan, or a following independent score) cannot
+      // be erased by a clipped combo or a pair of stale AP frames.
+      const confirmedGood = latest.unverifiedGood ? anchors.at(-2).candidates[0].good : latest.candidates[0].good;
+      if (path[0].good < confirmedGood) continue;
+      const step = { ...sample, units, candidates: [{ ...path[0], tail: combo || path[0].tail }] };
+      this.recovery = { latest, base, step, sample };
+      return 'waiting';
+    }
   }
 
   estimate(units, combo, candidates) {
@@ -256,12 +353,13 @@ class ScoreDecoder {
     if (counts && counts.good - prev.good < GOOD_BURST) this.display = { ...counts, units };
   }
 
-  canAdvance(score, combo, comboVisible = false) {
+  canAdvance(score, combo, comboVisible = false, strict = false) {
     if (this.notes < 50 || this.notes > 4500) return true;
     const units = scoreUnits(score, this.notes);
     if (units === null) return false;
     const trusted = this.trustedAnchors.at(-1);
-    if (!trusted) return true;
+    if (!trusted) return !strict;
+    if (strict && !combo && units - trusted.units >= TABLE_LIMIT) return false;
     const pending = this.pending.findLast(a => a.units < units);
     return (pending && this.canStep(pending, units, combo, comboVisible)) ||
       this.canStep(trusted, units, combo, comboVisible);
@@ -337,7 +435,7 @@ class ScoreDecoder {
     return { peak: Math.min(peak, limit), tail };
   }
 
-  decode({ score, combo }) {
+  decode({ score, combo, lineColor, at }) {
     if (!score || this.notes > 4500) return;
     const units = scoreUnits(score, this.notes);
     if (units === null) {
@@ -381,6 +479,8 @@ class ScoreDecoder {
       }
     }
 
+    // A late, incompatible combo cannot invalidate an already decoded score.
+    if (!candidates.length && trusted.score === score) return;
     const candidate = candidates[0];
     const burst = candidate && candidate.good - prev.good >= GOOD_BURST;
     // A small post-reset combo alone cannot explain a large Good jump.
@@ -389,13 +489,16 @@ class ScoreDecoder {
     const corroborated = (combo >= 3 && combo >= added) || (source && source.units > trusted.units &&
       units > source.units && source.candidates.some(c => candidate.good - c.good >= 0 &&
         candidate.good - c.good < GOOD_BURST && candidate.perfect >= c.perfect && candidate.peak >= c.peak));
-    const entry = { score, units, candidates, combo };
+    const unverifiedGood = lineColor !== 'cyan' && (trusted.units === units
+      ? trusted.unverifiedGood : candidate?.good > prev.good);
+    const entry = { score, units, candidates, combo, lineColor, at, unverifiedGood };
     if (candidates.length === 1 && (!burst || corroborated)) {
       this.display = { ...candidate, units };
       this.pending = [];
       this.ambiguousSince = null;
       if (combo) this.synced = entry;
       if (trusted.units === units) this.trustedAnchors.pop();
+      this.recovery = null;
       this.trustedAnchors.push(entry);
       if (this.trustedAnchors.length > WINDOW_SIZE) this.trustedAnchors.shift();
       return;

@@ -5,11 +5,11 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { PhigrosReader } = require('./reader');
+const { PhigrosReader, extractHudCandidates, parseHudStrip } = require('./reader');
 const { BreakTracker } = require('./break-tracker');
 const { TAP, HOLD } = require('./note-tracker');
 const { ScoreDecoder } = require('./score-decoder');
-const { createPlugin } = require('./index');
+const { createPlugin, attachChartTimeline } = require('./index');
 const manifest = require('./manifest.json');
 
 // Independent game formula: never use the decoder to generate its own truth.
@@ -25,10 +25,10 @@ function hud(value, combo, extra = {}) {
   };
 }
 
-function readerHarness(t, reader) {
+function readerHarness(t, reader, visionMode = 'auto') {
   const updates = [];
   let now = 10000, runs = 0;
-  if (!reader) reader = new PhigrosReader({ runtimeDir: '.', fixedTotalNotes: 1000,
+  if (!reader) reader = new PhigrosReader({ runtimeDir: '.', fixedTotalNotes: 1000, visionMode,
     onStateUpdate: update => updates.push(update) });
   const onRun = reader.onRun;
   reader.onRun = () => { runs++; onRun?.(); };
@@ -233,14 +233,15 @@ for (const fps of [30, 60]) {
 }
 
 // Track-level fixtures provide trusted hit counts independently of score decoding.
-function breakHarness() {
+function breakHarness(activeNotes) {
   const tracker = new BreakTracker();
   return { tracker,
     frame(now, noteMarks = [], { hits = 20, combo = 20, dropped = false,
       scoreIdle = false, white = false, peak = Math.max(20, combo || 0), ...extra } = {}) {
       tracker.observe({ comboInk: combo ? 200 : 0, hasProgressBar: true, fieldHeight: 400,
         noteMarks, badMarks: [], fadeMarks: [], holdMarks: [], ...extra }, now,
-      { combo, streak: combo || 20, hits, peak, dropped, scoreIdle, white, scoreVisible: true });
+      { combo, streak: combo || 20, hits, peak, dropped, scoreIdle, white, scoreVisible: true,
+        chart: activeNotes && { chartTimeMs: now, activeNotes } });
     }
   };
 }
@@ -549,4 +550,554 @@ test('P1 real Good burst: independent next score corroborates and restores all w
     { perfect: 134, good: 16, peak: 104, tail: 46 });
   assert.equal(decoder.pending.length, 0);
   t.diagnostic('genuine Good burst recovery: 1 independent score frame after provisional burst');
+});
+
+function hydraFrame(value, combo) {
+  const correct = String(value).padStart(7, '0');
+  return hud(value + 5000, combo, {
+    templateScoreText: correct, templateScoreGroups: 7, templateScoreConfidence: 0.721,
+    opencvScoreText: correct, opencvScoreConfidence: 0.74, opencvScoreOccluded: [3],
+    opencvScoreDigitConfidences: [0.9, 0.9, 0.9, 0.42, 0.9, 0.9, 0.9],
+    opencvComboText: String(combo), opencvComboGroups: 3, opencvComboConfidence: 0.92,
+    opencvComboDigitConfidences: [0.95, 0.9, 0.9], opencvComboOccluded: [1],
+    opencvScoreAlt: [{ text: '0649871', confidence: 0.68 }]
+  });
+}
+
+test('P0 Hydra: preserve primary, alternatives, digit confidence and occlusion independently', () => {
+  const frame = hydraFrame(644871, 700);
+  assert.deepEqual(parseHudStrip(frame), { score: 649871, combo: 700 });
+  const digits = extractHudCandidates(frame);
+  assert.deepEqual(digits.scoreCandidates.map(c => c.value), [649871, 644871, 644871, 649871]);
+  assert.deepEqual(digits.scoreOccluded, [3]);
+  assert.deepEqual(digits.comboOccluded, [1]);
+  assert.equal(digits.scoreCandidates[2].digitConfidences[3], 0.42);
+  assert.equal(digits.comboCandidates[1].groups, 3);
+  assert.equal(digits.comboCandidates[1].digitConfidences[1], 0.9);
+});
+
+test('P0 Hydra: two covered scores remain exact with a weak template and a matching OpenCV vote', t => {
+  const h = readerHarness(t);
+  h.reader.fixedTotalNotes = 1085;
+  for (const [value, combo] of [[644871, 700], [674364, 732]]) {
+    h.send(hydraFrame(value, combo), 1200);
+    assert.deepEqual([h.last.score, h.last.combo, h.last.perfect, h.last.good], [value, combo, combo - 1, 1]);
+    assert.equal(h.last.judgesSource, 'score_delta');
+  }
+});
+
+for (const mode of ['auto', 'legacy', 'opencv-digits', 'opencv-effects', 'opencv']) {
+  test('P0 independent digit and effect selection in ' + mode, t => {
+    const reader = new PhigrosReader({ runtimeDir: '.', fixedTotalNotes: 1085, visionMode: mode, onStateUpdate() {} });
+    t.after(() => reader.stop());
+    const frame = { ...hydraFrame(644871, 700), templateScoreText: '', opencvScoreText: '0649871',
+      opencvScoreAlt: [{ text: '0644871', confidence: 0.68 }] };
+    const digits = ['auto', 'opencv', 'opencv-digits'].includes(mode);
+    const effects = ['opencv', 'opencv-effects'].includes(mode);
+    reader._processAnalysis(frame, 10000);
+    assert.equal(reader.curScore, digits ? 644871 : 649871);
+    reader.resetRunState();
+    for (const at of [10100, 10200]) reader._processAnalysis(hud(0, null,
+      { opencvLineColor: 'gold', opencvGoldPx: 120, opencvWhitePx: 0 }), at);
+    assert.equal(reader.playStatus, effects ? 'AP' : 'PLAYING');
+    reader._processAnalysis(hud(0, null, { opencvFadeMarks: [{ x: 210, y: 260 }],
+      opencvLineColor: 'gold', opencvGoldPx: 120 }), 10233);
+    assert.equal(reader.breakTracker.pendingFades.length, Number(effects));
+  });
+}
+
+test('P0 OpenCV cannot turn seven letters into a retry without opening zero evidence', t => {
+  const h = readerHarness(t);
+  const zero = hud(0, null, { scoreText: 'OOOOOOO', opencvScoreText: '0000000', opencvScoreConfidence: 1,
+    templateScoreText: '0000000', templateScoreGroups: 7, templateScoreConfidence: 0.69 });
+  h.send(zero);
+  assert.equal(h.runs, 0);
+  h.send({ ...zero, templateScoreConfidence: 0.7 });
+  assert.equal(h.runs, 1);
+  h.send(hud(20000, 20), 600);
+  for (let i = 0; i < 3; i++) h.send({ ...zero, templateScoreConfidence: 1, progressRatio: 0 });
+  assert.equal(h.reader.curScore, 20000);
+  assert.equal(h.runs, 1);
+});
+
+function qzStart(t) {
+  const h = readerHarness(t);
+  h.reader.fixedTotalNotes = 1259;
+  for (const [value, combo] of [[22240, 28], [23328, 30], [23828, 30]]) {
+    h.send(hud(value, combo, { lineColor: 'gold' }), 17);
+  }
+  return h;
+}
+
+test('P0 QZKago: two distinct steps undo P28/G2, repeated scores cannot vote', t => {
+  const h = qzStart(t);
+  for (let i = 0; i < 3; i++) h.send(hud(23828, 30, { lineColor: 'gold' }), 17);
+  assert.deepEqual([h.last.perfect, h.last.good], [28, 2]);
+  assert.equal(h.reader.scoreDecoder.recovery.step.score, 23828);
+  h.send(hud(25417, 32, { lineColor: 'gold' }), 17);
+  assert.deepEqual([h.last.score, h.last.combo, h.reader.maxCombo, h.last.perfect, h.last.good,
+    h.last.playStatus, h.last.miss], [25417, 32, 32, 32, 0, 'AP', 0]);
+  assert.equal(h.reader.scoreDecoder.recovery, null);
+  assert.deepEqual(h.reader.scoreDecoder.history.map(s => s.score), [22240, 23828, 25417]);
+  assert.equal(h.reader.scoreDecoder.ambiguousSince, null);
+});
+
+test('P0 QZKago: recover the covered digit at Combo 30 only with matching independent streaks', t => {
+  const h = readerHarness(t);
+  h.reader.fixedTotalNotes = 1259;
+  h.send(hud(22240, 28, { lineColor: 'gold' }));
+  const combo = { lineColor: 'gold', goldPx: 47, whitePx: 0, templateComboText: '30',
+    templateComboGroups: 2, templateComboConfidence: 0.92 };
+  h.send(hud(23328, 30, { ...combo, templateScoreText: '0023020', templateScoreGroups: 7, templateScoreConfidence: 0.65 }));
+  assert.deepEqual([h.last.perfect, h.last.good], [28, 0]);
+  const covered = hud(0, 30, { ...combo, scoreText: '00?3828' });
+  assert.equal(h.reader._readHud({ ...covered, templateComboText: '' }, h.now, 200).score, null);
+  assert.equal(h.reader._readHud({ ...covered, scoreText: '00?3829' }, h.now, 200).score, null);
+  h.send(covered);
+  assert.deepEqual([h.last.score, h.last.perfect, h.last.good, h.last.playStatus], [23828, 30, 0, 'AP']);
+});
+
+test('P0 QZKago: a repeated erroneous anchor between the two clean steps casts no vote', t => {
+  const h = qzStart(t);
+  h.send(hud(23328, 30, { lineColor: 'gold' }), 17);
+  h.send(hud(25417, 32, { lineColor: 'gold' }), 17);
+  assert.deepEqual([h.last.perfect, h.last.good, h.last.combo, h.last.playStatus], [32, 0, 32, 'AP']);
+});
+
+test('P0 a weak occluded Combo cannot hide a strong score while the chart size is unknown', t => {
+  const h = readerHarness(t);
+  h.reader.fixedTotalNotes = 0;
+  h.send(hud(20000, null, { comboInk: 200, opencvComboText: '1141', opencvComboGroups: 4,
+    opencvComboConfidence: 0.41, opencvComboOccluded: [1, 2] }));
+  assert.deepEqual([h.last.score, h.last.combo], [20000, 0]);
+});
+
+test('P0 a corroborated Good survives two stale AP readings and a cyan Good survives replay', () => {
+  for (const color of ['gold', 'cyan']) {
+    const decoder = new ScoreDecoder();
+    decoder.observe(20000, 20, 1000);
+    decoder.observe(20685, 21, 1000, { lineColor: color });
+    if (color === 'gold') decoder.observe(21685, 22, 1000, { lineColor: color });
+    decoder.observe(23000, 23, 1000, { lineColor: 'gold' });
+    decoder.observe(24000, 24, 1000, { lineColor: 'gold' });
+    assert.equal(decoder.trustedAnchors.at(-1).candidates[0].good, 1);
+    assert.equal(decoder.observe(24685, 25, 1000).good, 1);
+  }
+});
+
+test('P0 history replay preserves a separately observed Bad', t => {
+  const h = qzStart(t);
+  h.send(hud(23828, null, { badMarks: [[230, 300]] }));
+  h.send(hud(25417, 32, { lineColor: 'gold' }));
+  assert.deepEqual([h.last.perfect, h.last.good, h.last.bad, h.last.playStatus], [32, 0, 1, 'PLAYING']);
+});
+
+test('P0 retry discards a disputed step, all old score anchors and effect identities', t => {
+  const h = qzStart(t);
+  h.reader.lockedTitle = 'QZKago';
+  const prior = h.reader.breakTracker;
+  for (let i = 0; i < 2; i++) h.send(hud(0, null, { progressRatio: 0 }));
+  assert.equal(h.runs, 2);
+  assert.equal(h.reader.lockedTitle, 'QZKago');
+  assert.notEqual(h.reader.breakTracker, prior);
+  assert.equal(h.reader.scoreDecoder.recovery, null);
+  assert.deepEqual(h.reader.scoreDecoder.trustedAnchors.map(a => a.units), [0]);
+});
+
+test('P0 settlement locks all four counts against pending replay and late analysis', t => {
+  const h = readerHarness(t);
+  h.send(hud(20000, 20));
+  h.send(hud(21370, 22));
+  h.send(hud(22000, 22));
+  assert.ok(h.reader.scoreDecoder.recovery);
+  const result = { resultTopText: '0957840', resultPgmText: '600 Max Combo 99.76% Accuracy 995 Perfect 4 Good Bad Miss',
+    resultColumns: [995, 4, 1, 0].map(n => ({ text: String(n), confidence: 0.9 })) };
+  h.send(result);
+  h.send(result);
+  assert.equal(h.reader.settlementLocked, true);
+  assert.equal(h.reader._filterScore(23000, h.now + 100, 23, true), false);
+  h.reader._recomputeLiveJudges(23, h.now + 100);
+  h.send(hud(23000, 23, { progressRatio: 0.82 }));
+  assert.equal(h.runs, 1);
+  assert.equal(h.reader.settlementLocked, true);
+  const counts = h.reader._liveCounts();
+  assert.deepEqual([counts.perfect, counts.good, counts.bad, counts.miss], [995, 4, 1, 0]);
+  assert.equal(h.reader.scoreDecoder.recovery, null);
+});
+
+test('P0 Desultory Signals: a stationary score rejects high digits and a rising drift', t => {
+  const h = readerHarness(t);
+  h.reader.fixedTotalNotes = 2019;
+  for (let i = 1; i <= 404; i++) h.send(hud(score(i, 0, Math.min(85, i), 2019), i <= 85 ? i : null));
+  for (let i = 1; i <= 62; i++) h.send(hud(score(404, i, 85, 2019), null));
+  assert.deepEqual([h.last.score, h.last.perfect, h.last.good], [202263, 404, 62]);
+  h.send(hud(202263, null), 2100);
+  const trustedAt = h.reader.lastMatchingScoreAt;
+  for (const value of [202264, 242263, 262263, 402263]) {
+    for (const delay of [5000, 100, 800]) {
+      h.send(hud(value, null, { badMarks: [[484, 14], [190, 71], [108, 311]] }), delay);
+      assert.deepEqual([h.last.score, h.last.perfect, h.last.good, h.last.bad], [202263, 404, 62, 0]);
+    }
+  }
+  for (let i = 0; i < 20; i++) {
+    h.send(hud(302263 + 500 * i, null), 100);
+    assert.equal(h.last.score, 202263);
+    assert.equal(h.reader.lastMatchingScoreAt, trustedAt);
+  }
+  assert.deepEqual([h.last.perfect, h.last.good], [404, 62]);
+});
+
+test('P0 Yukifuri: a cyan HUD rewind over a covered score needs a real transition', t => {
+  const h = readerHarness(t);
+  h.reader.fixedTotalNotes = 531;
+  for (let i = 0; i < 4; i++) h.send(hud(745866, 397, { progressRatio: 0.7766, lineColor: 'cyan' }));
+  const start = h.reader.runStartedAt;
+  for (const value of [147750, 147750, 147750, 10000, 10000]) {
+    h.send(hud(value, null, { progressRatio: 0.0797, lineColor: 'cyan' }));
+    assert.deepEqual([h.runs, h.reader.runStartedAt, h.last.score], [1, start, 745866]);
+  }
+  for (let i = 0; i < 4; i++) h.send(hud(745866, 397, { progressRatio: 0.78, lineColor: 'cyan' }));
+  h.send(hud(5650, 3, { progressRatio: 0.01, lineColor: 'gold' }));
+  assert.equal(h.runs, 1);
+  h.send(hud(7533, 4, { progressRatio: 0.011, lineColor: 'gold' }));
+  assert.deepEqual([h.runs, h.last.score], [2, 7533]);
+});
+
+test('P0 Happy ending: unreadable digits with a visible strip are not a HUD transition', t => {
+  const h = readerHarness(t, null, 'legacy');
+  h.send(hud(850000, 850, { progressRatio: 0.76 }));
+  sampleFor(550, 30, delay => h.send(hud(0, null, { scoreText: '', progressRatio: 0.76 }), delay));
+  h.send(hud(51000, null, { progressRatio: 0.1266 }));
+  assert.deepEqual([h.runs, h.last.score], [1, 850000]);
+  h.send(hud(851000, 851, { progressRatio: 0.761 }));
+  assert.deepEqual([h.last.score, h.last.combo], [851000, 851]);
+  pause(h, 650, 30);
+  h.send(hud(51000, 51, { progressRatio: 0.06 }));
+  assert.deepEqual([h.runs, h.last.score], [2, 51000]);
+});
+
+test('P0 repeated drift on the score grid cannot become a delayed jump', t => {
+  const h = readerHarness(t);
+  h.send(hud(20000, 20));
+  for (let i = 0; i < 30; i++) h.send(hud(121000 + i * 1000, null), 100);
+  assert.deepEqual([h.last.score, h.last.perfect, h.last.good, h.last.combo], [20000, 20, 0, 20]);
+});
+
+test('P0 after a break, jointly drifting score and Combo cannot turn elapsed rejection time into hit credit', t => {
+  const h = readerHarness(t);
+  h.send(hud(20000, 20));
+  for (let c = 3; c <= 10; c++) h.send(hud(20000 + c * 900, c), 100);
+  h.send(hud(29000, 10), 2500);
+  for (let i = 0; i < 38; i++) h.send(hud(129000 + i * 1000, 25 + i), 100);
+  assert.deepEqual([h.last.score, h.last.perfect, h.last.combo], [29000, 30, 10]);
+  h.send(hud(29900, 11));
+  assert.deepEqual([h.last.score, h.last.perfect, h.last.combo], [29900, 31, 11]);
+});
+
+test('P0 ambiguous combo stays at 90, while chords, catch-up and a new streak recover', t => {
+  const h = readerHarness(t);
+  h.send(hud(90000, 90));
+  h.send(hud(94000, 94), 17);
+  assert.equal(h.last.perfect, 94);
+  h.send(hud(136000, null), 2000);
+  assert.equal(h.last.score, 136000);
+  h.send(hud(136000, 136));
+  for (const c of [3, 4, 5]) h.send(hud(score(136 + c, 0, 136), c), 80);
+  assert.deepEqual([h.last.perfect, h.last.combo, h.last.miss], [141, 5, 1]);
+  const reader = h.reader;
+  Object.assign(reader, { curCombo: 90, lockedTotalNotes: 1259, curScore: 920000, lastComboScore: 920000 });
+  reader.scoreDecoder.ambiguousSince = 1;
+  for (let i = 1; i <= 4; i++) reader._filterCombo(1141, 200, true, h.now + i * 100);
+  assert.equal(reader.curCombo, 90);
+});
+
+for (const lineColor of ['gold', 'cyan']) {
+  test('P0 Horizon Blue: moving Drag and Hold at zero score preserve ' + lineColor, t => {
+    const h = readerHarness(t);
+    h.reader.fixedTotalNotes = 1084;
+    const line = { lineColor, goldPx: lineColor === 'gold' ? 169 : 0, cyanPx: lineColor === 'cyan' ? 169 : 0,
+      whitePx: 2, noteMarks: [], holdMarks: [[310, 250, 1]] };
+    h.send(hud(0, null, { ...line, dragMarks: [[192, 323, 60, 1]] }));
+    h.send(hud(0, null, { ...line, dragMarks: [[475, 302, 27, 1], [193, 335, 34, 1]] }));
+    assert.deepEqual([h.reader.breakTracker.miss, h.reader.hasBrokenCombo], [0, false]);
+    const good = Number(lineColor === 'cyan');
+    for (const count of [2, 3, 4]) {
+      h.send(hud(score(count - good, good, count, 1084), count < 3 ? null : count, { lineColor }));
+      assert.deepEqual([h.last.miss, h.last.playStatus], [0, good ? 'FC' : 'AP']);
+    }
+  });
+
+  test('P0 opening fade and Horizon Blue fourth hit preserve ' + lineColor, t => {
+    const h = readerHarness(t);
+    const first = lineColor === 'cyan' ? 1 : 0;
+    for (const c of [1, 2, 3, 4]) {
+      const points = score(c - first, first, c);
+      const extra = { lineColor, fadeMarks: c === 2 ? [[210, 255]] : [] };
+      h.send(hud(points, c < 3 ? null : c, extra));
+      if (c === 2) assert.equal(h.reader.breakTracker.pendingFades.length, 1);
+      if (c === 4) {
+        h.send(hud(points, null, { lineColor, fadeMarks: [[430, 280]] }));
+        h.send(hud(points, c, { lineColor }), 150);
+      }
+      assert.deepEqual([h.last.miss, h.last.playStatus, h.reader.hasBrokenCombo], [0, first ? 'FC' : 'AP', false]);
+    }
+    assert.equal(h.reader.breakTracker.pendingFades.length, 0);
+  });
+}
+
+for (const kind of ['Drag', 'Hold']) {
+  test('P0 a confirmed white line still counts a missed opening ' + kind, t => {
+    const h = readerHarness(t);
+    const line = { lineColor: 'white', whitePx: 120, noteMarks: [] };
+    for (const y of [323, 335]) {
+      const effect = kind === 'Drag' ? { dragMarks: [[192, y, y === 323 ? 60 : 34, 1]] }
+        : { holdMarks: [[310, y, 1]] };
+      h.send(hud(0, null, { ...line, ...effect }));
+    }
+    assert.deepEqual([h.last.miss, h.reader.hasBrokenCombo, h.last.playStatus], [1, true, 'PLAYING']);
+  });
+}
+
+for (const evidence of ['white', 'persistent', 'paired']) {
+  test('P0 real opening Miss confirmed by ' + evidence, t => {
+    const h = readerHarness(t);
+    const fade = [[210, 255]];
+    h.send(hud(2000, null, { lineColor: 'gold', fadeMarks: fade }));
+    assert.equal(h.last.miss, 0);
+    for (let i = 0; i < 2; i++) {
+      const white = evidence === 'white';
+      h.send(hud(2000, null, { lineColor: white ? 'white' : 'gold', whitePx: white ? 110 : 0,
+        fadeMarks: white ? [] : evidence === 'paired' ? [...fade, [246, 255]] : fade }), 65);
+    }
+    assert.deepEqual([h.last.bad, h.last.miss, h.last.playStatus], [0, 1, 'PLAYING']);
+  });
+}
+
+function chartHarness(t, visionMode) {
+  const h = readerHarness(t, null, visionMode);
+  const frames = [];
+  h.send(hud(4000, 4, { lineColor: 'gold' }));
+  h.reader.lockedTitle = 'Sample';
+  const position = { synced: true, boundsValid: true, chartTimeMs: 3317, completedNotes: 5,
+    openedNotes: 6, activeNotes: [], marginMs: 120 };
+  h.reader.getChartPosition = frame => {
+    frames.push(frame);
+    return { ...frame, ...position };
+  };
+  function send(time, hits = 4, extra = {}, delay = time - position.chartTimeMs || 17) {
+    position.chartTimeMs = time;
+    h.send(hud(hits * 1000, hits, { lineColor: 'gold', progressRatio: time / 100000, ...extra }), delay);
+  }
+  return { h, position, frames, send };
+}
+
+test('P0 Spasmodic: repeated P4 over 17 ms is one observation, P5 removes the deficit', t => {
+  const { h, send } = chartHarness(t);
+  send(3317);
+  send(3334);
+  assert.equal(h.reader.pendingChartDeficits.size, 1);
+  assert.deepEqual([h.last.miss, h.last.playStatus], [0, 'AP']);
+  send(3350, 5);
+  assert.equal(h.reader.pendingChartDeficits.size, 0);
+  assert.deepEqual([h.last.perfect, h.last.miss, h.last.playStatus], [5, 0, 'AP']);
+});
+
+test('P0 the live clock confirms a stalled score across progress pixels lasting 200 ms', t => {
+  const h = readerHarness(t);
+  const times = Array.from({ length: 1000 }, (_, i) => 100 * (i + 1));
+  attachChartTimeline(h.reader, { matchTimeline: () => ({ difficulty: 'IN', totalNotes: 1000,
+    durationMs: 100000, hitTimesMs: times, closeTimesMs: times.map(end => end + 180) }) });
+  h.send(hud(4000, 4));
+  h.reader.lockedTitle = 'Sample';
+  for (let at = 400; at <= 1200; at += 20) {
+    h.send(hud(4000, 4, { progressRatio: Math.floor(at / 200) / 500, lineColor: 'gold' }), 20);
+    if (at < 1000) assert.equal(h.last.miss, 0);
+  }
+  assert.equal(h.reader.chartSync.synced, true);
+  assert.ok(h.last.miss >= 1);
+});
+
+test('P0 a different score verifies only the persistent deficit, stalled scoring verifies each level separately', t => {
+  const { h, send, position } = chartHarness(t);
+  send(3317);
+  position.completedNotes = 6;
+  send(3350, 5);
+  assert.equal(h.last.miss, 1);
+  position.openedNotes = 9;
+  position.completedNotes = 7;
+  send(3400, 5);
+  position.completedNotes = 8;
+  send(3490, 5);
+  assert.equal(h.last.miss, 1);
+  send(3530, 5);
+  assert.equal(h.last.miss, 2);
+  send(3610, 5);
+  assert.equal(h.last.miss, 3);
+  assert.equal(h.last.playStatus, 'PLAYING');
+});
+
+test('P0 a stalled bar, frozen video, loss of sync and hidden pause cannot confirm old gaps', t => {
+  const { h, send, position } = chartHarness(t);
+  send(3317);
+  send(3600, 4, { progressRatio: 0.03317 });
+  assert.equal(h.last.miss, 0);
+  position.frozen = true;
+  send(3800);
+  assert.equal(h.reader.pendingChartDeficits.size, 0);
+  position.frozen = false;
+  send(3900);
+  position.synced = false;
+  send(4100);
+  assert.equal(h.reader.pendingChartDeficits.size, 0);
+  position.synced = true;
+  send(4200);
+  pause(h, 5100, 30);
+  assert.equal(h.reader.pendingChartDeficits.size, 0);
+  send(4250);
+  send(4267);
+  assert.deepEqual([h.runs, h.songs, h.last.miss, h.last.playStatus], [1, 1, 0, 'AP']);
+});
+
+test('P1 unresolved and covered HUD frames still reach the chart clock with null hits', t => {
+  const { h, send, frames } = chartHarness(t);
+  send(3317);
+  send(3380, 4, { scoreText: '' });
+  send(3440, 4, { scoreText: '0504000' });
+  send(3500, 5);
+  assert.deepEqual(frames.map(frame => frame.hits), [4, null, null, 5]);
+  assert.equal(h.last.miss, 0);
+  assert.equal(h.reader.pendingChartDeficits.size, 0);
+});
+
+test('P1 Stasis: remove M16 at the physical upper bound, prefer Bad and exclude inferences from the clock', t => {
+  const { h, send, position, frames } = chartHarness(t);
+  const tracker = h.reader.breakTracker;
+  Object.assign(tracker, { bad: 1, miss: 16, inferred: 16 });
+  position.openedNotes = 12;
+  send(3317);
+  assert.equal(frames[0].losses, 1);
+  assert.deepEqual([tracker.bad, tracker.miss, h.last.bad, h.last.miss], [1, 7, 1, 7]);
+  position.openedNotes = 30;
+  send(3350);
+  assert.equal(h.last.miss, 7);
+  position.openedNotes = 6;
+  send(3400, 5);
+  assert.deepEqual([tracker.bad, tracker.miss, h.last.miss], [1, 0, 0]);
+  position.synced = false;
+  send(3450, 5);
+  assert.deepEqual([h.last.bad, h.last.miss], [1, 0]);
+});
+
+const redContour = { x: 210, y: 250, w: 52, h: 7, area: 300, aspect: 7.4, redness: 90, fillRatio: 0.82, angle: 85 };
+
+test('P1 a chart Hold survives a long hidden head and never takes the overlapping Tap credit', () => {
+  const h = breakHarness([{ id: '0:A:0', type: 1, startMs: 270, endMs: 270, positionX: -5 },
+    { id: '0:A:1', type: 3, startMs: 270, endMs: 3300, positionX: 5 }]);
+  const [tap, hold] = approach(h, [TAP, HOLD], [140, 500]);
+  assert.deepEqual([tap.noteId, hold.noteId], ['0:A:0', '0:A:1']);
+  for (let now = 270; now < 3300; now += 30) h.frame(now, [], { hits: 21, combo: 21 });
+  assert.deepEqual([tap.result, hold.holdState, h.tracker.miss], ['hit', 'suspected_release', 0]);
+  h.frame(3300, [], { hits: 22, combo: 22 });
+  assert.equal(hold.holdState, 'completed');
+  assert.deepEqual([...h.tracker.notes.results], [['0:A:0', 'hit'], ['0:A:1', 'hit']]);
+});
+
+test('P1 a late red bar transfers the only chart chord hit to its peer', () => {
+  const h = breakHarness([{ id: '0:A:1', type: 1, startMs: 270, endMs: 270, positionX: -5 },
+    { id: '0:B:2', type: 1, startMs: 270, endMs: 270, positionX: 5 }]);
+  const [left, right] = approach(h, [TAP, TAP], [140, 500]);
+  for (let now = 270; now <= 420; now += 30) h.frame(now, [], { hits: 21, combo: null, dropped: now === 270 });
+  assert.deepEqual([left.result, right.result], ['hit', 'miss']);
+  h.frame(450, [], { hits: 21, combo: null, badMarks: [[140, 288]] });
+  h.frame(480, [], { hits: 21, combo: null, badMarks: [[140, 288]] });
+  assert.deepEqual([h.tracker.bad, h.tracker.miss], [1, 0]);
+  assert.deepEqual([...h.tracker.notes.results], [['0:A:1', 'bad'], ['0:B:2', 'hit']]);
+});
+
+test('P1 a late rotating Tap bar replaces a chart loss and keeps the same note ID across effects', t => {
+  const { h, send, position } = chartHarness(t, 'opencv-effects');
+  position.activeNotes = [{ id: '0:A:4', type: 1, positionX: -3, startMs: 3150, endMs: 3150 }];
+  send(3317);
+  send(3450);
+  assert.deepEqual([h.last.bad, h.last.miss], [0, 1]);
+  send(3470, 4, { opencvRedCandidates: [redContour] });
+  send(3520, 4, { opencvRedCandidates: [{ ...redContour, angle: -86, x: 238, y: 266 }] });
+  assert.equal(h.reader.breakTracker.red.length, 1);
+  send(3760, 4, { comboInk: 0, badMarks: [[210, 250]], fadeMarks: [[210, 250]] });
+  assert.deepEqual([h.last.bad, h.last.miss], [1, 0]);
+  assert.equal(h.reader.breakTracker.notes.results.get('0:A:4'), 'bad');
+});
+
+test('P1 a Tap outside the confirmed closed prefix adds a distinct Bad, then closes only once', t => {
+  const { h, send, position } = chartHarness(t, 'opencv-effects');
+  position.activeNotes = [{ id: '0:A:4', index: 4, type: 2, startMs: 3000, endMs: 3000 },
+    { id: '0:A:5', index: 5, type: 1, startMs: 3490, endMs: 3490 }];
+  send(3317);
+  send(3450);
+  assert.deepEqual([h.last.bad, h.last.miss], [0, 1]);
+  send(3490, 4, { opencvRedCandidates: [redContour] });
+  assert.deepEqual([h.last.bad, h.last.miss], [1, 1]);
+  position.completedNotes = 6;
+  send(3810);
+  send(3960);
+  assert.deepEqual([h.last.bad, h.last.miss], [1, 1]);
+});
+
+test('P1 two separated red bars can claim two simultaneous chart slots without positionX', () => {
+  const h = breakHarness(['0:A:0', '1:B:0'].map(id => ({ id, type: 1, startMs: 270, endMs: 270 })));
+  for (const now of [270, 300, 550]) h.frame(now, [], { combo: null, badMarks: [[140, 280], [500, 280]] });
+  assert.deepEqual([h.tracker.bad, h.tracker.miss], [2, 0]);
+  assert.deepEqual([...h.tracker.notes.results.values()], ['bad', 'bad']);
+});
+
+test('P1 a chart-confirmed gap preserves the Tap classification after a temporary zero upper bound', t => {
+  const { h, send, position } = chartHarness(t, 'opencv-effects');
+  position.activeNotes = [{ id: '0:A:4', index: 4, type: 1, startMs: 3400, endMs: 3400 }];
+  position.completedNotes = position.openedNotes = 4;
+  send(3317, 4, { opencvRedCandidates: [redContour] });
+  assert.deepEqual([h.reader.breakTracker.bad, h.last.bad, h.last.miss], [1, 1, 0]);
+  position.openedNotes = 5;
+  send(3450);
+  assert.deepEqual([h.reader.breakTracker.bad, h.last.bad, h.last.miss], [1, 1, 0]);
+  position.completedNotes = 5;
+  send(3710);
+  send(3850);
+  assert.deepEqual([h.last.bad, h.last.miss], [1, 0]);
+});
+
+test('P1 the late rails of an inferred Hold confirm one miss for the whole chart ID', () => {
+  const h = breakHarness([{ id: '0:A:0', type: 3, startMs: 270, endMs: 4200 }]);
+  approach(h);
+  for (let now = 270; now <= 750; now += 30) h.frame(now, [], { combo: null, dropped: now === 270 });
+  assert.deepEqual([h.tracker.miss, h.tracker.inferred], [1, 1]);
+  h.tracker.limitLosses(0);
+  assert.equal(h.tracker.miss, 1, 'a real combo reset survives even before its window opens');
+  for (const now of [780, 810, 3400, 3430]) h.frame(now, [], { combo: null,
+    scoreIdle: true, holdMarks: [[210, 230, 1]] });
+  assert.deepEqual([h.tracker.miss, h.tracker.inferred, h.tracker.confirmedLosses], [1, 0, 1]);
+});
+
+test('P1 only Tap may become Bad, reject non-Tap artwork, weak contours and idle backgrounds', t => {
+  const { h, send, position } = chartHarness(t, 'opencv-effects');
+  for (const type of [2, 3, 4]) {
+    position.activeNotes = [{ id: '0:B:' + type, type, startMs: 3300, endMs: 3600 }];
+    send(3317 + type * 40, 4, { comboInk: 0, badMarks: [[type * 80, 300]],
+      opencvRedCandidates: [{ ...redContour, x: 330 + type * 50 }] });
+  }
+  position.activeNotes = [{ id: '0:A:4', type: 1, startMs: 3500, endMs: 3500 }];
+  send(3500, 4, { comboInk: 0, opencvRedCandidates: [{ ...redContour, redness: 15 },
+    { ...redContour, aspect: 2 }, { ...redContour, fillRatio: 0.2 }, { ...redContour, area: 920 },
+    { ...redContour, y: 14 }], badMarks: [[484, 14]] });
+  assert.equal(h.last.bad, 0);
+  position.synced = false;
+  send(5900, 4, { comboInk: 0, opencvRedCandidates: [redContour], badMarks: [[210, 250]] });
+  assert.equal(h.last.bad, 0);
+});
+
+test('P1 all chart windows closed: confirmed losses account for every unhit note', t => {
+  const { h, send, position } = chartHarness(t);
+  position.openedNotes = position.completedNotes = 1000;
+  send(98000);
+  send(98200);
+  assert.equal(h.last.bad + h.last.miss, 1000 - h.last.perfect - h.last.good);
 });

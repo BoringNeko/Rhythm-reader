@@ -186,6 +186,74 @@ function parseHudStrip(rawInput, comboInkArg = 999) {
   return { score, combo };
 }
 
+const visionModes = new Set(['auto', 'legacy', 'opencv-digits', 'opencv-effects', 'opencv']);
+
+function extractHudCandidates(input, comboInk = 999, mode = 'auto') {
+  const raw = typeof input === 'object' && input || { hudText: input };
+  comboInk = raw.comboInk ?? comboInk;
+  const split = raw.scoreText !== undefined || raw.comboText !== undefined;
+  const win = parseHudStrip(split ? { scoreText: raw.scoreText, comboText: raw.comboText } : raw.hudText, comboInk);
+  if (split && win.score == null && raw.comboText) {
+    win.combo = parseHudStrip({ scoreText: '0000000', comboText: raw.comboText }, comboInk).combo;
+  }
+  const cv = mode !== 'legacy' && mode !== 'opencv-effects';
+  const list = value => Array.isArray(value) ? value : [];
+  const scoreOccluded = cv ? list(raw.opencvScoreOccluded) : [];
+  const comboOccluded = cv ? list(raw.opencvComboOccluded) : [];
+  const scoreCandidates = [], comboCandidates = [];
+  if (win.score != null) scoreCandidates.push({ source: 'winrt', value: win.score, confidence: 0.8 });
+  if (win.combo != null) comboCandidates.push({ source: 'winrt', value: win.combo, confidence: 0.8 });
+  function collect(source, kind, text, confidence, alternative = false) {
+    const digits = String(text ?? '').trim();
+    const score = kind === 'Score';
+    const value = Number(digits);
+    if (score ? !/^\d{7}$/.test(digits) || value > 1000000 :
+        comboInk < 18 || !/^\d{1,4}$/.test(digits) || value < 3 || value > 5000) return;
+    const key = source + kind;
+    const groups = raw[key + 'Groups'] ?? digits.length;
+    if (groups !== digits.length) return;
+    const digitConfidences = list(raw[key + 'DigitConfidences']);
+    const occluded = source === 'opencv' ? (score ? scoreOccluded : comboOccluded) : [];
+    (score ? scoreCandidates : comboCandidates).push({ source, value, groups, alternative,
+      confidence: Math.max(0, Math.min(1, Number(confidence) || 0)), digitConfidences, occluded });
+  }
+  for (const kind of ['Score', 'Combo']) {
+    collect('template', kind, raw['template' + kind + 'Text'], raw['template' + kind + 'Confidence']);
+    if (cv) collect('opencv', kind, raw['opencv' + kind + 'Text'], raw['opencv' + kind + 'Confidence']);
+  }
+  if (cv) for (const alt of list(raw.opencvScoreAlt)) {
+    collect('opencv', 'Score', alt?.text ?? alt, alt?.confidence ?? raw.opencvScoreConfidence, true);
+  }
+  return { scoreCandidates, comboCandidates, scoreOccluded, comboOccluded };
+}
+
+// Count independent classifiers, not alternate readings of the same glyph.
+function rankDigits(candidates, occluded) {
+  const values = new Map();
+  for (const candidate of candidates) {
+    const { value, source, confidence, digitConfidences, alternative } = candidate;
+    const group = values.get(value) ?? { value, weight: 0, sources: new Set(), reliable: false };
+    if (group.sources.has(source)) continue;
+    group.sources.add(source);
+    const weakest = digitConfidences?.length ? Math.min(...digitConfidences) : confidence;
+    const weight = 0.8 * confidence + 0.2 * weakest;
+    group.weight += weight - (alternative ? 0.3 : 0) - (source === 'winrt' && occluded.length ? 0.2 : 0);
+    group.reliable ||= !alternative && confidence >= 0.8 || group.sources.size >= 2;
+    values.set(value, group);
+  }
+  return [...values.values()];
+}
+
+function changedDigits(a, b) {
+  let count = 0;
+  while (a || b) {
+    if (a % 10 !== b % 10) count++;
+    a = Math.floor(a / 10);
+    b = Math.floor(b / 10);
+  }
+  return count;
+}
+
 function parsePhigrosLevel(rawText) {
   const s = String(rawText || '')
     .replace(/\s+/g, ' ')
@@ -434,7 +502,10 @@ function normalizeCaptureConfig(config) {
 }
 
 class PhigrosReader {
-  constructor({ runtimeDir, catalog, onStateUpdate, onRhythmTick, fixedTotalNotes = 0, getChartPosition }) {
+  constructor({ runtimeDir, catalog, onStateUpdate, onRhythmTick, fixedTotalNotes = 0, getChartPosition,
+    visionMode = process.env.PHIGROS_VISION_MODE }) {
+    this.visionMode = visionModes.has(visionMode) ? visionMode : 'auto';
+    this.useCvEffects = ['opencv', 'opencv-effects'].includes(this.visionMode);
     this.runtimeDir = runtimeDir;
     this.catalog = catalog;
     this.fixedTotalNotes = fixedTotalNotes;
@@ -501,7 +572,9 @@ class PhigrosReader {
     this._resetJudges();
     this.catalogNotesLocked = Boolean(this.fixedTotalNotes);
     this.lowScoreStreak = 0;
+    this.retryBar = null;
     this.noScoreStreak = 0;
+    this.hudHiddenSince = null;
     this.playEntryStreak = 0;
     this.lastEntryScore = -1;
     this.lastValidScoreAt = 0;
@@ -612,7 +685,7 @@ class PhigrosReader {
 
   reconnect() {
     if (!this.running) return;
-    this.pendingChartLoss = null;
+    this._clearChartPending();
     this.chartSync?.onReconnect(this.frameTime);
     clearTimeout(this.retryTimer);
     this.windowWorker.stop();
@@ -640,7 +713,7 @@ class PhigrosReader {
   }
 
   _switchSource(method) {
-    this.pendingChartLoss = null;
+    this._clearChartPending();
     this.chartSync?.onSourceSwitch(this.frameTime);
     // A late OBS response must not advance the solver after WGC takes over.
     this.sourceId++;
@@ -867,7 +940,7 @@ class PhigrosReader {
       const password = this.config.obsPassword;
       this.status.lastError = password && err.message.includes(password) ? 'OBS 采集失败，请检查连接设置' : err.message;
       this.status.connected = false;
-      this.pendingChartLoss = null;
+      this._clearChartPending();
       this.chartSync?.onReconnect(this.frameTime);
       this.fpsWindow = [];
       this.onPreviewReset?.();
@@ -1074,7 +1147,61 @@ class PhigrosReader {
     return true;
   }
 
-  _filterScore(rawScore, now, combo, comboVisible) {
+  _readHud(ocr, now, comboInk) {
+    if (/^o{7}$/i.test(String(ocr.scoreText ?? '').trim())) {
+      const opening = this.curScore === 0 && ocr.templateScoreGroups === 7 &&
+        ocr.templateScoreText === '0000000' && ocr.templateScoreConfidence >= 0.70;
+      return { score: opening ? 0 : null, combo: null };
+    }
+    const hud = extractHudCandidates(ocr, comboInk, this.visionMode);
+    const scores = rankDigits(hud.scoreCandidates, hud.scoreOccluded);
+    const combos = rankDigits(hud.comboCandidates, hud.comboOccluded);
+    if (!combos.some(c => c.reliable)) combos.push({ value: null, weight: 0, reliable: true });
+    const playing = this.phase === 'playing' || this.phase === 'idle' && this.runStartedAt > 0;
+    const notes = playing ? this.lockedTotalNotes : this.fixedTotalNotes;
+    const dt = Math.max(0, now - this.lastMatchingScoreAt);
+    // A covered glyph can turn a chord into an exact but false Good pair.
+    // Use the score grid only to fill an explicitly missing digit, and only
+    // with independent combo readings, a gold line and an existing AP.
+    const ap = playing && notes >= 50 && this.playStatus === 'AP' && ocr.lineColor === 'gold' && this.liveJudges;
+    const streak = ap && combos.find(c => c.reliable && c.value > ap.perfect && c.value <= notes && c.sources.size >= 2);
+    const apScore = streak && Math.round(scoreFor(streak.value, 0, streak.value, notes));
+    const glyphs = String(ocr.scoreText ?? '').trim();
+    if (streak && /^\d*\?\d*$/.test(glyphs) && glyphs.length === 7 && ocr.goldPx > (ocr.whitePx ?? 0) &&
+        Number(glyphs.replace('?', String(this.curScore).padStart(7, '0')[glyphs.indexOf('?')])) === apScore) {
+      return { score: apScore, combo: streak.value };
+    }
+    let best = -Infinity, result = { score: null, combo: null };
+    for (const s of scores) {
+      const score = s.value;
+      for (const c of combos) {
+        const combo = c.value;
+        const match = this.scoreDecoder.assess(score, combo, notes, ocr.comboInk >= 18);
+        if (c === streak && match?.goodGrowth > 0 && s.sources.size === 1 && scores.length > 1 &&
+            changedDigits(score, apScore) === 1) continue;
+        if (!s.reliable && (!score || !match?.exact || !match.feasible)) continue;
+        if (!c.reliable && !match?.exact) continue;
+        let rank = s.weight + c.weight;
+        if (match) {
+          rank += match.feasible ? 3 : -3;
+          if (match.exact) {
+            rank += 3;
+            if (playing && match.peak < this.maxCombo) rank -= 1;
+            if (ocr.lineColor !== 'cyan') rank -= Math.min(2, match.goodGrowth * 0.6);
+          }
+          if (playing && (score - this.curScore) * notes > (5 + Math.ceil(dt * 0.06)) * 1000000) rank -= 7;
+        }
+        if (rank > best) {
+          best = rank;
+          result = { score, combo, corroborated: s.sources.size >= 2 };
+        }
+      }
+    }
+    return result;
+  }
+
+  _filterScore(rawScore, now, combo, comboVisible, lineColor, corroborated = false) {
+    if (this.settlementLocked) return false;
     if (rawScore === this.curScore) {
       this.lastMatchingScoreAt = now;
       this.pendingScore = null;
@@ -1083,7 +1210,39 @@ class PhigrosReader {
 
     const N = this.lockedTotalNotes || 0;
     const unitNote = N >= 50 ? (1000000 / N) : 1500;
+    const increase = rawScore - this.curScore;
+    // Check before replaying a recovery window: a damaged last digit can
+    // round to exactly the same numerator as the last accepted score.
+    if (N >= 50 && increase > 0 && increase < Math.floor(585000 / N) - 2) return false;
+    if (increase > 0 && N >= 50 && !combo && !corroborated) {
+      const idleMs = now - this.lastScoreChangeAt;
+      const highDigits = idleMs >= 1500 && increase >= 10000 && changedDigits(rawScore, this.curScore) <= 2;
+      const stalled = idleMs >= 1500 && this.lastMatchingScoreAt - this.lastScoreChangeAt >= 750;
+      const coveredStreak = comboVisible && this.liveJudges && !this.hasBrokenCombo && idleMs >= 1000;
+      if (highDigits || ((stalled || coveredStreak) && !this.scoreDecoder.canAdvance(rawScore, null, comboVisible, true))) return false;
+    }
 
+    // Conflicting readings must reach the replay window even if the normal
+    // forward filter would discard them. Never replay an impossible jump.
+    const dt = Math.max(0, now - this.lastMatchingScoreAt);
+    const maxHits = 5 + Math.ceil(dt * 0.06);
+    if (this.scoreDecoder.notes === N && Math.abs(rawScore - this.curScore) <= maxHits * unitNote + 2) {
+      const recovery = this.scoreDecoder.tryRecovery({ score: rawScore, combo, lineColor, at: now });
+      if (recovery === 'waiting') return false;
+      if (recovery === 'recovered') {
+        const restored = this.scoreDecoder.display;
+        this.curScore = this.lastComboScore = rawScore;
+        this.curCombo = combo ?? restored.tail;
+        this.maxCombo = restored.peak;
+        this.pendingCombo = this.comboDrop = this.pendingScore = null;
+        this.lastScoreChangeAt = this.lastMatchingScoreAt = now;
+        this.liveJudges = null;
+        this.breakTracker.rollbackScore();
+        this.hasBrokenCombo = Boolean(this.breakTracker.bad || this.breakTracker.miss || this.confirmedDrop);
+        this._clearChartPending();
+        return true;
+      }
+    }
     // A provisional score may itself be an OCR spike. A feasible reading
     // from the last exact count can replace it without a four-frame delay.
     const trusted = this.scoreDecoder.trustedAnchors.at(-1);
@@ -1097,35 +1256,39 @@ class PhigrosReader {
 
     // Use time since the last matching frame, not the length of a Hold.
     // Allow simultaneous notes plus up to 60 hits/s during a capture gap.
-    const maxGain = since => Math.ceil(unitNote * (5 + Math.ceil(Math.max(0, now - since) * 0.06)));
+    const maxGain = unitNote * maxHits + 2;
     const plausible = gain >= 0 && rawScore >= 150 && (this.scoreDecoder.notes !== N ||
       this.scoreDecoder.canAdvance(rawScore, combo, comboVisible));
     // Moving lines can cover the leading zeros for much longer than one
     // frame. A burst after a long rest needs corroboration from the HUD.
-    const idleJump = !combo && !comboVisible && now - this.lastScoreChangeAt >= 1000 && gain > 5 * unitNote;
+    const resetFits = combo >= 3 && combo < this.curCombo && N >= 50 &&
+      (gain + 2) * N >= combo * 585000 && (gain - 2) * N <= combo * 1000000 && plausible;
+    const noGrowth = !resetFits && (!combo || combo <= this.curCombo);
+    const idleJump = noGrowth && this.lastMatchingScoreAt - this.lastScoreChangeAt >= 750 && gain > 5 * unitNote;
     // With no chart size, moving lines over a stationary score can turn
     // one zero into a 3 or 9 for several consecutive frames.
     const idleUnknown = N < 50 && !combo && this.hasBrokenCombo && now - this.lastScoreChangeAt >= 2000;
     // A single damaged digit can land on the scoring grid after an OCR gap.
     // Require corroboration for a dense burst without matching combo growth.
-    const burst = gain > unitNote * 9 && gain > unitNote * (3 + Math.max(0, now - this.lastMatchingScoreAt) * 0.03) &&
+    const burst = gain > unitNote * 9 && gain > unitNote * (3 + dt * 0.03) &&
       (!combo || combo - this.curCombo + 2 < gain / unitNote);
-    if (!plausible || idleJump || idleUnknown || burst || gain > maxGain(this.lastMatchingScoreAt)) {
-      // A line can cover the same digit for many frames. Count distinct
-      // rising scores to recover from a bad reading or a wrong chart size.
-      const prev = this.pendingScore;
-      // Small corruptions of the leading zeros must not contribute to
-      // the confirmation time or step count of a subsequent large jump.
-      const consistent = prev && prev.idleJump === idleJump && now - prev.at <= 650 &&
-        (prev.val < this.curScore) === (gain < 0) &&
-        rawScore >= prev.val && rawScore - prev.val <= maxGain(prev.at);
+    const prev = this.pendingScore;
+    const consistent = prev && now - prev.at <= 650 && rawScore >= prev.val;
+    // A stream of rejected scores cannot buy time for its original jump,
+    // even when an unrelated Combo reading starts increasing as well.
+    const blocked = gain > maxGain || idleJump || (!resetFits && (burst || consistent && prev.blocked));
+    if (!plausible || blocked || idleUnknown) {
       const since = consistent ? prev.since : now;
-      const count = consistent ? prev.count + Number(rawScore > prev.val) : 1;
-      const repeated = idleUnknown && consistent && rawScore === prev.val && gain <= 5 * unitNote && now - since >= 100;
-      const confirmed = (plausible && (repeated || now - since >= (idleJump ? 750 : 450))) ||
-        (count >= 4 && now - since >= 200);
+      // Ink alone may be a crossing line. Two independent, short scoring
+      // steps with no peak growth can establish a real hidden reset.
+      const hiddenReset = comboVisible && !combo && consistent && rawScore > prev.val && prev.grid &&
+        this.scoreDecoder.assess(rawScore, null, N, false)?.exact &&
+        (rawScore - prev.val) * N <= 3000000 && gain <= unitNote * 5;
+      const confirmed = (plausible || hiddenReset) && !blocked && (!idleUnknown ||
+        consistent && rawScore === prev.val && gain <= 5 * unitNote && now - since >= 100);
       if (!confirmed) {
-        this.pendingScore = { val: rawScore, at: now, since, count, idleJump };
+        const grid = !combo && comboVisible && this.scoreDecoder.assess(rawScore, null, N, false)?.exact;
+        this.pendingScore = { val: rawScore, at: now, since, blocked, grid };
         return false;
       }
     }
@@ -1162,6 +1325,11 @@ class PhigrosReader {
     if (rawCombo >= this.curCombo) {
       this.comboDrop = null;
       const dC = rawCombo - this.curCombo;
+      const elapsed = Math.max(0, now - (this.lastComboAt ?? this.runStartedAt));
+      const byTime = 5 + Math.ceil(elapsed * 0.06);
+      const byScore = N >= 50 ? Math.floor((scoreGain + 2) * N / 585000) : 25;
+      if (dC > 5 && (!scoreGain || (this.scoreDecoder.ambiguousSince != null &&
+          dC > Math.min(byTime, byScore + 2)))) return false;
       // A continuing streak gains at most one Perfect plus peak bonus per
       // hit. A clipped digit must not lower the decoder's future peak bound.
       const exceedsGain = N >= 50 && this.curCombo >= 3 && (scoreGain - 2) * N > dC * 1000000;
@@ -1191,6 +1359,7 @@ class PhigrosReader {
         }
       }
       this.curCombo = rawCombo;
+      this.lastComboAt = now;
       this.maxCombo = Math.max(this.maxCombo, rawCombo);
       this.lastComboScore = this.curScore;
       this.pendingCombo = null;
@@ -1234,6 +1403,7 @@ class PhigrosReader {
 
     if (confirmedDrop) {
       this.curCombo = rawCombo;
+      this.lastComboAt = now;
       this.lastComboScore = this.curScore;
       this.comboDrop = null;
       return true;
@@ -1242,21 +1412,47 @@ class PhigrosReader {
     return false;
   }
 
+  _clearChartPending() {
+    this.pendingChartLoss = null;
+    this.chartBounds = null;
+    this.chartFrame = null;
+    this.pendingChartDeficits = new Map();
+  }
+
   _resetJudges() {
+    this.lastComboAt = null;
+    this.confirmedDrop = false;
     this.scoreDecoder = new ScoreDecoder();
     this.breakTracker = new BreakTracker();
     this.chartPosition = null;
-    this.pendingChartLoss = null;
+    this.chartStreak = null;
+    this._clearChartPending();
     this.liveJudges = null;
     this.hasBrokenCombo = false;
     this.playStatus = 'PLAYING';
     this.calibratedNotes = 0;
     this.nSamples = [];
     this.settlementLocked = false;
+    this.finalCounts = null;
     this.settlementCandidateKey = '';
     this.settlementCandidateStreak = 0;
     this.lineCandidate = null;
     this.zeroRetry = null;
+  }
+
+  _fuseLine(ocr) {
+    const cv = ocr.opencvLineColor;
+    if (!this.useCvEffects || !['gold', 'cyan', 'white'].includes(cv)) return ocr;
+    const base = ocr.lineColor;
+    const cvPx = color => ocr['opencv' + color[0].toUpperCase() + color.slice(1) + 'Px'] || 0;
+    const same = base === cv;
+    const valid = ['gold', 'cyan', 'white'].includes(base);
+    // Prefer the stronger scan when the two probes disagree. A close tie
+    // cannot change the established line on a single flash.
+    if (valid && !same && cvPx(cv) <= (ocr[base + 'Px'] || 0) * 1.5) return ocr;
+    return { ...ocr, lineColor: cv, goldPx: cvPx('gold') + (same ? ocr.goldPx || 0 : 0),
+      cyanPx: cvPx('cyan') + (same ? ocr.cyanPx || 0 : 0),
+      whitePx: cvPx('white') + (same ? ocr.whitePx || 0 : 0) };
   }
 
   _confirmedLine(ocr, now) {
@@ -1309,7 +1505,8 @@ class PhigrosReader {
     return color === 'gold';
   }
 
-  _recomputeLiveJudges(combo, now) {
+  _recomputeLiveJudges(combo, now, lineColor) {
+    if (this.settlementLocked) return false;
     let changed = combo !== null && this._trySelfCalibrateN(this.curScore, combo, now);
     const history = this.scoreDecoder.history;
     if (!this.lockedTotalNotes && this.curScore !== history.at(-1)?.score) {
@@ -1322,7 +1519,7 @@ class PhigrosReader {
       }
     }
     const previous = this.scoreDecoder.notes === this.lockedTotalNotes ? this.liveJudges : null;
-    const decoded = this.scoreDecoder.observe(this.curScore, combo, this.lockedTotalNotes);
+    const decoded = this.scoreDecoder.observe(this.curScore, combo, this.lockedTotalNotes, { lineColor, at: now });
     this.liveJudges = decoded;
     if (decoded) {
       const hits = decoded.perfect + decoded.good;
@@ -1350,22 +1547,24 @@ class PhigrosReader {
   // Optional synchronous chart provider. Return the frame identity below,
   // synced: true and completedNotes, counting only closed judgement windows
   // (including Hold releases). A progress percentage cannot supply this.
-  _observeChart(now, bar, combo) {
+  _observeChart(now, bar, combo, scoreVisible = true) {
     if (this.settlementLocked) return;
-    const pending = this.pendingChartLoss;
-    this.pendingChartLoss = null;
     const song = this.lockedEntry?.id || this.lockedTitle;
     const difficulty = this.lockedDiff;
     const totalNotes = this.lockedTotalNotes;
-    const previous = this.chartPosition;
-    if (previous && (previous.song !== song || previous.difficulty !== difficulty || previous.totalNotes !== totalNotes)) {
-      this.chartPosition = null;
-    }
-    if (!song || !difficulty || !totalNotes || this.pendingScore) return;
-    if (!this.liveJudges && this.curScore !== 0) return;
     const runStartedAt = this.runStartedAt;
-    const hits = this.liveJudges ? this.liveJudges.perfect + this.liveJudges.good : 0;
-    const explained = Math.max(this.chartPosition?.losses ?? 0, this.breakTracker.bad + this.breakTracker.miss);
+    const previous = this.chartFrame ?? this.chartPosition;
+    if (previous && (previous.song !== song || previous.difficulty !== difficulty ||
+        previous.totalNotes !== totalNotes || previous.runStartedAt !== runStartedAt)) {
+      this.chartPosition = null;
+      this.chartStreak = null;
+      this._clearChartPending();
+      this.breakTracker.notes.clearChart();
+    }
+    if (!song || !difficulty || !totalNotes) return this._clearChartPending();
+    const hits = !scoreVisible || this.pendingScore ? null : this.liveJudges
+      ? this.liveJudges.perfect + this.liveJudges.good : (this.curScore === 0 ? 0 : null);
+    const explained = this.breakTracker.mergedLosses(this.chartPosition, this.breakTracker.confirmedLosses);
     let position;
     try {
       position = this.getChartPosition({ song, difficulty, totalNotes, runStartedAt, now,
@@ -1373,37 +1572,89 @@ class PhigrosReader {
         durationSec: this.lockedEntry?.durationSec, losses: explained,
         hasProgressBar: bar != null, progressRatio: bar, hits, combo, scoreChanged: this.lastScoreChangeAt === now });
     } catch {
-      return;
+      return this._clearChartPending();
     }
     if (position?.synced !== true || position.song !== song || position.difficulty !== difficulty ||
-        position.runStartedAt !== runStartedAt || position.now !== now || position.totalNotes !== totalNotes) return;
+        position.runStartedAt !== runStartedAt || position.now !== now || position.totalNotes !== totalNotes ||
+        position.frozen || position.paused) return this._clearChartPending();
     const completed = position.completedNotes;
-    if (!Number.isInteger(completed) || completed < 0 || completed > totalNotes) return;
-    const losses = completed - hits;
-    if (losses <= explained) return;
-    // Confirm only the bound both frames support. A larger bound must itself
-    // survive the next score reading before it can lower AP or FC.
-    if (pending && pending.song === song && pending.difficulty === difficulty && pending.totalNotes === totalNotes &&
-        pending.runStartedAt === runStartedAt && now > pending.now && now - pending.now <= 1000 &&
-        pending.losses <= losses && pending.losses > explained) {
-      this.chartPosition = { song, difficulty, totalNotes, losses: pending.losses };
-      this.playStatus = 'PLAYING';
+    const opened = position.openedNotes ?? totalNotes;
+    if (!Number.isInteger(completed) || completed < 0 || completed > opened ||
+        !Number.isInteger(opened) || opened > totalNotes || hits > opened || position.residualMs > 340) {
+      return this._clearChartPending();
     }
-    if (losses > (this.chartPosition?.losses ?? 0)) {
-      this.pendingChartLoss = { song, difficulty, totalNotes, runStartedAt, now, losses };
+    if (hits == null || position.boundsValid === false) {
+      this._clearChartPending();
+      this.chartFrame = position;
+      return;
     }
+    let lower = Math.max(0, completed - hits);
+    const upper = opened - hits;
+    this.chartBounds = { lower, upper };
+    this.chartFrame = position;
+    // H - Combo identifies the start of an uninterrupted streak. Opening
+    // new windows cannot make older duplicate effects valid again.
+    const tracker = this.breakTracker;
+    const prior = this.chartStreak;
+    if (combo >= 8 && combo === this.liveJudges?.tail && hits > combo) {
+      const start = hits - combo;
+      const same = prior?.start === start && prior.mark === tracker.lastMark && now - prior.at <= 650;
+      this.chartStreak = { start, mark: tracker.lastMark, at: now, upper: same ? Math.min(prior.upper, upper) : upper };
+    } else if (combo != null || (prior && now - prior.at > 650)) this.chartStreak = null;
+    // During a continuous scoring streak a drifting clock cannot confirm
+    // more gaps than the prior windows allow. A stall or the final releases
+    // can still establish new losses without a visible combo reset.
+    if (this.chartStreak && !position.tail && now - this.lastScoreChangeAt < 650) {
+      lower = Math.min(lower, Math.max(this.chartStreak.upper, tracker.bad + tracker.miss, this.chartPosition?.losses ?? 0));
+    }
+    if (position.stationary) return;
+    // Older providers only emitted timestamped closed counts. Full timeline
+    // providers must advance both their own clock and the actual HUD bar.
+    const legacy = position.chartTimeMs == null && position.openedNotes == null;
+    const time = legacy ? now : position.chartTimeMs;
+    const margin = legacy ? 100 : Math.max(120, position.marginMs || 0);
+    let confirmed = Math.min(this.chartPosition?.losses ?? 0, upper);
+    let prefix = this.chartPosition?.completed;
+    const pending = this.pendingChartDeficits;
+    for (const level of pending.keys()) {
+      if (level > lower || level <= confirmed) pending.delete(level);
+    }
+    for (let level = confirmed + 1; level <= lower; level++) {
+      const first = pending.get(level);
+      const valid = first && now > first.last && now - first.last <= 1000 && time >= first.time;
+      const moving = valid && (legacy || position.tail ||
+        (bar != null && first.bar != null && bar > first.bar && position.barMoving !== false));
+      if (valid && (this.curScore > first.score || (moving && now - first.now >= margin && time - first.time >= margin))) {
+        confirmed = level;
+        prefix = first.completed;
+        pending.delete(level);
+      } else if (valid) first.last = now;
+      else pending.set(level, { now, last: now, time, bar, score: this.curScore, completed, losses: level });
+    }
+    this.pendingChartLoss = pending.get(confirmed + 1) ?? null;
+    this.chartPosition = confirmed ? { song, difficulty, totalNotes, runStartedAt, losses: confirmed, completed: prefix } : null;
+    if (confirmed) this.playStatus = 'PLAYING';
   }
 
   _liveCounts() {
+    if (this.settlementLocked && this.finalCounts) return { ...this.finalCounts };
     const hits = this.liveJudges || this.scoreDecoder.display;
     const tracker = this.breakTracker;
-    const losses = this.chartPosition?.losses ?? 0;
-    const tracked = losses > 0 || (tracker.available && (this.curScore > 0 || tracker.bad > 0 || tracker.miss > 0));
+    let losses = tracker.mergedLosses(this.chartPosition);
+    const streak = this.chartStreak;
+    if (streak && this.chartFrame && streak.mark === tracker.lastMark && this.chartFrame.now - streak.at <= 650) {
+      // In the outro, prefer verified effects and closed notes over old
+      // trajectory estimates while the same combo is still visible.
+      const visual = this.chartFrame.tail && this.chartPosition ? tracker.confirmedLosses : losses;
+      losses = Math.max(this.chartPosition?.losses ?? 0, Math.min(visual, streak.upper));
+    }
+    losses = Math.max(tracker.bad, tracker.confirmedDrops, Math.min(losses, this.chartBounds?.upper ?? Infinity));
+    const tracked = losses > 0 || (tracker.available && this.curScore > 0);
     const noHits = tracked && this.curScore === 0;
     const remaining = this.lockedTotalNotes >= 50
       ? Math.max(0, this.lockedTotalNotes - (hits?.perfect || 0) - (hits?.good || 0)) : Infinity;
     const bad = tracked ? Math.min(tracker.bad, remaining) : null;
-    const miss = tracked ? Math.min(Math.max(tracker.miss, losses - bad), remaining - bad) : null;
+    const miss = tracked ? Math.max(0, Math.min(losses, remaining) - bad) : null;
     const hasJudges = Boolean(hits || tracked);
     return {
       hasJudges,
@@ -1417,16 +1668,24 @@ class PhigrosReader {
   }
 
   _observeBreaks(ocr, now, combo, dropped, scoreVisible, color) {
+    if (this.settlementLocked) return;
     // Only a score-compatible combo can establish a streak. Keep the
     // lower readings during debounce so even short runs can be tracked.
+    const stalled = now - this.lastScoreChangeAt >= 2000;
     const visible = (combo === this.curCombo && this.curScore === this.lastComboScore) ||
-      (this.comboDrop && combo === this.comboDrop.last && this.comboDrop.at === now);
-    const hits = this.liveJudges ? this.liveJudges.perfect + this.liveJudges.good : (this.curScore === 0 ? 0 : null);
+      (!stalled && this.comboDrop && combo === this.comboDrop.last && this.comboDrop.at === now);
+    const hits = !scoreVisible ? null : this.liveJudges ? this.liveJudges.perfect + this.liveJudges.good : (this.curScore === 0 ? 0 : null);
     this.breakTracker.observe(ocr, now, {
       combo: visible ? combo : null, dropped, scoreVisible, streak: this.curCombo, hits,
       peak: this.liveJudges?.peak, white: color === 'white',
-      scoreIdle: this.curScore === 0 || now - this.lastScoreChangeAt >= 2000
+      useCvEffects: this.useCvEffects, chart: this.chartFrame, chartLosses: this.chartPosition?.losses ?? 0,
+      scoreIdle: this.curScore === 0 || stalled, stalled
     });
+    if (this.chartBounds) {
+      this.breakTracker.limitLosses(this.chartBounds.upper);
+      this.hasBrokenCombo = this.confirmedDrop || Boolean(this.liveJudges && this.liveJudges.peak < hits);
+      if (!this.hasBrokenCombo && !this.chartPosition && this.liveJudges) this.playStatus = this.liveJudges.good ? 'FC' : 'AP';
+    }
     if (this.breakTracker.bad || this.breakTracker.miss) {
       this.hasBrokenCombo = true;
       this.playStatus = 'PLAYING';
@@ -1617,7 +1876,7 @@ class PhigrosReader {
     const rawResultCombo = `${ocr.resultTopText || ''}\n${ocr.resultPgmText || ''}`;
     const isSongSelect = Boolean(ocr.isSongSelect) || /\bEZ\b[\s\S]{0,25}\bHD\b[\s\S]{0,25}\bIN\b/i.test(rawResultCombo);
     if (isSongSelect) {
-      this.pendingChartLoss = null;
+      this._clearChartPending();
       this.chartSync?.resetRun();
       this.runStartedAt = 0;
       this.playEntryStreak = 0;
@@ -1631,6 +1890,7 @@ class PhigrosReader {
       return;
     }
 
+    ocr = this._fuseLine(ocr);
     const comboInk = typeof ocr.comboInk === 'number' ? ocr.comboInk : 999;
     const hasComboWord = Boolean(ocr.hasComboWord);
     const templateComboText = cleanNumericToken(ocr.templateComboText || '');
@@ -1640,23 +1900,7 @@ class PhigrosReader {
       templateComboText.length <= 4 &&
       templateComboGroups === templateComboText.length &&
       templateComboConfidence >= 0.86;
-    const hasSplitHud = (ocr.scoreText !== undefined || ocr.comboText !== undefined);
-    let { score, combo } = parseHudStrip(hasSplitHud ? ocr : ocr.hudText, comboInk);
-    // WinRT sometimes reads the entire opening score as O's. Require an
-    // independent seven-zero template before accepting an all-letter token.
-    if (score === null && this.curScore === 0 && /^o{7}$/i.test(ocr.scoreText) &&
-        ocr.templateScoreGroups === 7 && ocr.templateScoreText === '0000000' &&
-        ocr.templateScoreConfidence >= 0.70) score = 0;
-    // Recover a partially obscured score only when a complete template
-    // reading also agrees with a short, feasible scoring increment.
-    if (score === null && this.phase === 'playing' && this.liveJudges &&
-        ocr.templateScoreGroups === 7 && ocr.templateScoreConfidence >= 0.70 &&
-        /^[0-9]{7}$/.test(ocr.templateScoreText)) {
-      const value = Number(ocr.templateScoreText);
-      if (value > this.curScore && value <= 1000000 &&
-          (value - this.curScore) * this.lockedTotalNotes <= 12000000 &&
-          this.scoreDecoder.canAdvance(value, combo)) score = value;
-    }
+    const { score, combo, corroborated } = this._readHud(ocr, now, comboInk);
     const levelObj = ocr.levelText ? parsePhigrosLevel(ocr.levelText) : null;
     const titleCandidates = Array.isArray(ocr.titleCandidates) && ocr.titleCandidates.length
       ? ocr.titleCandidates
@@ -1667,14 +1911,16 @@ class PhigrosReader {
       : null;
 
     // Preserve the last confirmed result until a new gameplay HUD is stable.
-    if (settlement && this.settlementLocked) {
+    const bar = ocr.hasProgressBar && Number.isFinite(ocr.progressRatio) &&
+      ocr.progressRatio >= 0 && ocr.progressRatio <= 1 ? ocr.progressRatio : null;
+    // A late mid-song HUD can contain both a score and a level. Require an
+    // opening HUD or a return through song select before releasing results.
+    if (this.settlementLocked && (settlement || (this.runStartedAt && (bar > 0.1 || score > 8000)))) {
       this.playEntryStreak = 0;
       return;
     }
     const paused = this.phase === 'idle' && this.runStartedAt > 0;
     const continuing = this.phase === 'playing' || paused;
-    const bar = ocr.hasProgressBar && Number.isFinite(ocr.progressRatio) &&
-      ocr.progressRatio >= 0 && ocr.progressRatio <= 1 ? ocr.progressRatio : null;
     let color = continuing && !settlement ? this._confirmedLine(ocr, now) : null;
     const zeroRetry = !settlement && continuing && this.curScore === 0 && this._isZeroRetry(ocr, now, score, bar, color);
     if (!settlement && this.phase !== 'playing') {
@@ -1686,7 +1932,8 @@ class PhigrosReader {
           (score >= this.lastEntryScore && score - this.lastEntryScore <= 150000);
         this.playEntryStreak = consistent ? this.playEntryStreak + 1 : 1;
         this.lastEntryScore = score;
-        if (this.playEntryStreak < 2 && !(ocr.hasProgressBar && levelObj)) return;
+        const clearEntry = ocr.hasProgressBar && levelObj && (!this.settlementLocked || score === 0);
+        if (this.playEntryStreak < 2 && !clearEntry) return;
       }
     }
 
@@ -1710,7 +1957,7 @@ class PhigrosReader {
 
     // ==================== 1. SETTLEMENT SCREEN ====================
     if (settlement) {
-      this.pendingChartLoss = null;
+      this._clearChartPending();
       this.chartSync?.onPause(now);
       this.phase = 'result';
       this.status.phase = 'result';
@@ -1803,6 +2050,8 @@ class PhigrosReader {
           judgesConfidence: settlement.confidence
         };
         finalStatus = counts.bad || counts.miss ? 'PLAYING' : (counts.good === 0 ? 'AP' : 'FC');
+        this.finalCounts = { ...counts };
+        this.scoreDecoder.recovery = null;
         this.status.lastRaw.judges = this.settlementCandidateKey;
         this.status.lastRaw.settlement = this.settlementCandidateKey;
         this.lockedTotalNotes = exactN;
@@ -1840,6 +2089,9 @@ class PhigrosReader {
     // ==================== 2. ACTIVE GAMEPLAY ====================
     if (score !== null) {
       const gapMs = continuing && this.noScoreStreak && this.lastValidScoreAt ? now - this.lastValidScoreAt : 0;
+      // OCR can fail for half a second while the progress strip stays visible.
+      const afterTransition = gapMs >= 500 && this.hudHiddenSince != null && now - this.hudHiddenSince >= 180;
+      this.hudHiddenSince = null;
       this.hiddenMs += gapMs;
       this.noScoreStreak = 0;
       this.lastValidScoreAt = now;
@@ -1852,13 +2104,18 @@ class PhigrosReader {
       // Mid-song effects can mimic a shorter bar. Beyond the first 3%,
       // require a substantial rewind paired with a significant score drop.
       const substantialReset = rewound && this.lastRunBar - bar > 0.025 &&
-        (gapMs >= 500 || (priorScore >= 18000 && bar <= 0.1));
-      const opening = bar == null || (bar <= 0.03 && (!comparable || rewound)) || substantialReset;
+        (afterTransition || (priorScore >= 18000 && bar <= 0.1));
       const earlyRetry = this.lowScoreStreak >= 2 && priorScore > 8000 && score <= 3000 && combo == null;
-      const lowScore = continuing && opening && score < priorScore && (score === 0 || earlyRetry ||
+      const openingLimit = Math.min(30000, Math.max(15000, 18000000 / (this.lockedTotalNotes || 1000)));
+      const opening = bar == null || (bar <= 0.03 && (!comparable || rewound)) || substantialReset;
+      const plausibleRestart = score === 0 || afterTransition || (ocr.lineColor !== 'cyan' &&
+        (earlyRetry || (rewound && score <= openingLimit && changedDigits(score, priorScore) > 1)));
+      const lowScore = continuing && opening && plausibleRestart && score < priorScore && (score === 0 || earlyRetry ||
         (priorScore >= 18000 && score <= 8000) || (rewound && score <= priorScore * 0.5));
-      this.lowScoreStreak = lowScore ? this.lowScoreStreak + 1 : 0;
-      const resetAfterGap = gapMs >= 500 && substantialReset && lowScore;
+      const stable = bar == null || this.retryBar == null || Math.abs(bar - this.retryBar) <= 0.01;
+      this.lowScoreStreak = lowScore ? (stable ? this.lowScoreStreak + 1 : 1) : 0;
+      this.retryBar = lowScore ? bar : null;
+      const resetAfterGap = afterTransition && substantialReset && lowScore;
       const isRetry = zeroRetry || resetAfterGap || this.lowScoreStreak >= (priorScore >= 18000 ? 2 : 3);
       const isFreshStart = !continuing || isRetry;
       this.phase = 'playing';
@@ -1866,6 +2123,8 @@ class PhigrosReader {
       let incSongNow = false;
       let isMetaChange = false;
       let brokeCombo = false;
+      // A single blue flash cannot permanently confirm a disputed Good.
+      const scoreColor = !isFreshStart && color === 'cyan' ? color : (ocr.lineColor === 'gold' ? 'gold' : undefined);
 
       if (isFreshStart) {
         this.curScore = score;
@@ -1881,6 +2140,7 @@ class PhigrosReader {
         this.comboDrop = null;
         this.pendingCombo = null;
         this.lowScoreStreak = 0;
+        this.retryBar = null;
         this.runStartedAt = now;
         this.chartSync?.resetRun({ preserveChart: isRetry, runStartedAt: now });
         this.onRun?.();
@@ -1920,9 +2180,9 @@ class PhigrosReader {
         }
         isMetaChange = true;
       } else {
-        if (!lowScore) this._filterScore(score, now, combo, ocr.comboInk >= 18);
+        if (!lowScore) this._filterScore(score, now, combo, ocr.comboInk >= 18, scoreColor, corroborated);
         brokeCombo = this.curScore === score && this._filterCombo(combo, comboInk, hasComboWord, now, comboTemplateReliable);
-        if (brokeCombo) this.hasBrokenCombo = true;
+        if (brokeCombo) this.confirmedDrop = this.hasBrokenCombo = true;
 
         // Smooth anchored timeline + anti-glitch top-bar gentle calibration!
         if (this.lastRunBar == null) this.lastRunBar = bar;
@@ -1957,13 +2217,12 @@ class PhigrosReader {
 
       // A stale combo over a newer score would constrain every later hit.
       const syncedCombo = this.curScore === score && this.curCombo === combo && this.lastComboScore === score ? combo : null;
-      if (this._recomputeLiveJudges(syncedCombo, now)) isMetaChange = true;
+      if (this._recomputeLiveJudges(syncedCombo, now, scoreColor)) isMetaChange = true;
       if (isRetry ? score > 0 : !lowScore) {
-        this._observeBreaks(ocr, now, combo, brokeCombo, true, color);
-        if (this.getChartPosition && this.curScore === score) this._observeChart(now, bar, syncedCombo);
-        else this.pendingChartLoss = null;
+        if (this.getChartPosition) this._observeChart(now, bar, syncedCombo, this.curScore === score);
+        this._observeBreaks(ocr, now, combo, brokeCombo, this.curScore === score, color);
         this._observeLine(color);
-      } else this.pendingChartLoss = null;
+      } else this._clearChartPending();
 
       if (this.status.lastRaw) {
         this.status.lastRaw.score = this.curScore;
@@ -1977,8 +2236,16 @@ class PhigrosReader {
 
       this._emitCurrentPlaying(incSongNow, isMetaChange);
     } else {
-      this.pendingChartLoss = null;
       this.noScoreStreak++;
+      if (ocr.hasProgressBar || ocr.hasComboWord) this.hudHiddenSince = null;
+      else this.hudHiddenSince ??= this.noScoreStreak === 1 ? this.lastValidScoreAt : now;
+      if (this.phase === 'playing' && this.getChartPosition && (bar != null || this.chartSync?.synced)) {
+        this._observeChart(now, bar, null, false);
+      }
+      else if (this.phase === 'playing' && this.noScoreStreak === 1) {
+        this._clearChartPending();
+        this.chartSync?.onPause(now);
+      }
       if (this.phase === 'playing') {
         const { bad, miss } = this.breakTracker;
         const previousStatus = this.playStatus;
@@ -2003,6 +2270,7 @@ module.exports = {
   PhigrosReader,
   normalizeCaptureConfig,
   parseHudStrip,
+  extractHudCandidates,
   parsePhigrosLevel,
   parseSettlementSplit
 };

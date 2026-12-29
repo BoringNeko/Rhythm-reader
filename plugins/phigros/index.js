@@ -29,7 +29,8 @@ function attachChartTimeline(reader, chartStore, enabled = true) {
     reader.chartTimelineEnabled = value;
     lookup = null;
     sync.resetRun();
-    reader.pendingChartLoss = null;
+    reader._clearChartPending();
+    reader.breakTracker.notes.clearChart();
     if (!value && !reader.settlementLocked) reader.chartPosition = null;
     reader.chartSync = value ? sync : null;
     reader.getChartPosition = value ? position : undefined;
@@ -101,10 +102,10 @@ function createPlugin({ dataDir, manifest }) {
     });
   }
 
-  function session({ publish, connection, idle, timing, fixedTotalNotes, chartTimelineEnabled, preview, resetPreview }) {
+  function session({ publish, connection, idle, timing, fixedTotalNotes, chartTimelineEnabled, preview, resetPreview, visionMode }) {
     let runId;
     let locked = false;
-    const reader = new PhigrosReader({ runtimeDir, catalog, fixedTotalNotes, onStateUpdate(update) {
+    const reader = new PhigrosReader({ runtimeDir, catalog, fixedTotalNotes, visionMode, onStateUpdate(update) {
       if (!reader.running || locked) return;
       runId ??= randomUUID();
       locked = reader.settlementLocked;

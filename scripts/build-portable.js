@@ -134,11 +134,19 @@ async function buildPortable({ outDir = path.join(root, 'dist'), skipUiBuild = f
     fs.writeFileSync(path.join(dir, 'portable.marker'), '');
     const metadata = { name: 'rhythm-reader', version, private: true, license: 'GPL-3.0-only' };
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify(metadata, null, 2) + '\n');
+    const dependencies = worker.dependencies.map(file => ({
+      ...file, path: path.posix.join(path.posix.dirname(workerPath), file.path)
+    }));
     const manifest = {
       appVersion: version, protocolVersion: plugin.protocolVersion, platform: 'win32-x64', nodeVersion: process.version,
       desktopShell: tauri ? 'tauri' : 'edge-app',
       plugins: [{ id: plugin.id, version: plugin.version, catalogSongs: songs.length }],
-      worker: { path: workerPath, sha256: worker.sha256 }, builtAt: new Date().toISOString()
+      worker: {
+        path: workerPath, size: worker.size, sha256: worker.sha256,
+        config: dependencies.find(file => file.path === workerPath + '.config'),
+        opencv: { version: worker.opencvVersion, files: dependencies.filter(file => file.path.endsWith('.dll')) }
+      },
+      builtAt: new Date().toISOString()
     };
     fs.writeFileSync(path.join(dir, 'version-manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
     zip(dir, dir + '.zip');

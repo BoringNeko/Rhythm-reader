@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Linq;
@@ -13,6 +14,10 @@ internal sealed class WindowRecognition {
     private long lastHash;
     private string scoreText = "", comboText = "";
     private bool hasComboWord;
+    private PhiOpenCv vision;
+    internal PhiOpenCv Vision {
+        get { return vision ?? (vision = new PhiOpenCv()); }
+    }
 
     public WindowRecognition() {
         var languages = OcrEngine.AvailableRecognizerLanguages;
@@ -50,6 +55,7 @@ internal sealed class WindowRecognition {
     }
 
     public object Analyze(Bitmap src, bool playing, bool scanLine, string debugPath) {
+        var timer = Stopwatch.StartNew();
         long hash;
         int ink, split, maxY, scoreGroups, comboGroups;
         string score, combo;
@@ -67,15 +73,30 @@ internal sealed class WindowRecognition {
             if (!String.IsNullOrEmpty(debugPath)) {
                 try { PhiVisionFast.SaveDebugOverlay(small ?? src, debugPath); } catch (Exception) { }
             }
-            return new {
-                scoreText, comboText, hasComboWord, comboInk = ink,
-                templateScoreText = score, templateComboText = combo,
-                templateScoreConfidence = scoreConfidence, templateComboConfidence = comboConfidence,
-                templateScoreGroups = scoreGroups, templateComboGroups = comboGroups,
-                probe.hasProgressBar, probe.progressRatio, probe.lineColor, probe.badMarks, probe.fadeMarks,
-                probe.holdMarks, probe.dragMarks, probe.noteMarks, probe.fieldHeight,
-                probe.goldPx, probe.cyanPx, probe.whitePx
-            };
+            var fields = Vision.Analyze(src, timer.Elapsed.TotalMilliseconds);
+            fields["scoreText"] = scoreText;
+            fields["comboText"] = comboText;
+            fields["hasComboWord"] = hasComboWord;
+            fields["comboInk"] = ink;
+            fields["templateScoreText"] = score;
+            fields["templateComboText"] = combo;
+            fields["templateScoreConfidence"] = scoreConfidence;
+            fields["templateComboConfidence"] = comboConfidence;
+            fields["templateScoreGroups"] = scoreGroups;
+            fields["templateComboGroups"] = comboGroups;
+            fields["hasProgressBar"] = probe.hasProgressBar;
+            fields["progressRatio"] = probe.progressRatio;
+            fields["lineColor"] = probe.lineColor;
+            fields["badMarks"] = probe.badMarks;
+            fields["fadeMarks"] = probe.fadeMarks;
+            fields["holdMarks"] = probe.holdMarks;
+            fields["dragMarks"] = probe.dragMarks;
+            fields["noteMarks"] = probe.noteMarks;
+            fields["fieldHeight"] = probe.fieldHeight;
+            fields["goldPx"] = probe.goldPx;
+            fields["cyanPx"] = probe.cyanPx;
+            fields["whitePx"] = probe.whitePx;
+            return fields;
         }
     }
 

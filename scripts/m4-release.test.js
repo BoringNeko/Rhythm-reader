@@ -279,6 +279,25 @@ for (const kind of ['测试进程 PID', '无关子进程/错误脚本', '篡改�
   });
 }
 
+const opencvVersion = '4.14.0.20261127';
+const dllVersions = {
+  'OpenCvSharp.dll': opencvVersion, 'OpenCvSharpExtern.dll': opencvVersion,
+  'System.Memory.dll': '4.6.3', 'System.Buffers.dll': '4.6.1',
+  'System.Numerics.Vectors.dll': '4.6.1', 'System.Runtime.CompilerServices.Unsafe.dll': '6.1.2'
+};
+
+function assertWorkerFiles(dir, files, prefix = '') {
+  const names = ['WindowWorker.exe.config', ...Object.keys(dllVersions)];
+  assert.deepEqual(files.map(file => file.path).sort(), names.map(name => prefix + name).sort());
+  assert.deepEqual(fs.readdirSync(path.join(dir, prefix)).sort(), ['WindowWorker.exe', ...names].sort());
+  for (const file of files) {
+    const bytes = fs.readFileSync(path.join(dir, file.path));
+    assert.equal(file.size, bytes.length, file.path);
+    assert.equal(file.sha256, sha256(bytes), file.path);
+    if (file.path.endsWith('.dll')) assert.equal(file.version, dllVersions[path.basename(file.path)]);
+  }
+}
+
 test('M4 Worker：真实构建的 PE 文件和 SHA-256 有效，预编译加载优先于开发态编译', windowsOnly, async t => {
   const s = scope(t);
   const built = await workerBuilder.buildWorker({ outFile: s.file('构建 输出', 'WindowWorker.exe') });
@@ -291,7 +310,8 @@ test('M4 Worker：真实构建的 PE 文件和 SHA-256 有效，预编译加载�
   const pe = bytes.readUInt32LE(0x3c);
   assert.equal(bytes.toString('ascii', pe, pe + 4), 'PE\0\0');
   assert.equal(bytes.readUInt16LE(pe + 4), 0x8664, 'Worker 必须是 x64');
-  assert.deepEqual(fs.readdirSync(path.dirname(built.exePath)), ['WindowWorker.exe'], '不得遗留编译暂存目录');
+  assert.equal(built.opencvVersion, opencvVersion);
+  assertWorkerFiles(path.dirname(built.exePath), built.dependencies);
 
   // Resolve installation paths against an actual module copy; never rename
   // or replace a developer-owned Worker in the checkout.
@@ -332,6 +352,89 @@ test('M4 Worker：真实构建的 PE 文件和 SHA-256 有效，预编译加载�
   await once(child, 'spawn', { signal: AbortSignal.timeout(10000) });
   assert.equal(tracked.error, undefined);
   await tracked.stop();
+});
+
+test('M4 Worker：OBS 同帧输出候选，独立开关、缺库与源码模式可回退', windowsOnly, async t => {
+  const s = scope(t);
+  const built = await workerBuilder.buildWorker({ outFile: s.file('含 OpenCV', 'WindowWorker.exe') });
+  const { stdout } = await run(powershell, ['-NoProfile', '-NonInteractive', '-Command', [
+    "$ErrorActionPreference = 'Stop'",
+    'Add-Type -AssemblyName System.Drawing',
+    '$bmp = [Drawing.Bitmap]::new(768,480)',
+    '$g = [Drawing.Graphics]::FromImage($bmp)',
+    '$g.Clear([Drawing.Color]::Black)',
+    '$g.TextRenderingHint = [Drawing.Text.TextRenderingHint]::AntiAliasGridFit',
+    "$font = [Drawing.Font]::new('Segoe UI',22,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)",
+    "$combo = [Drawing.Font]::new('Segoe UI',32,[Drawing.FontStyle]::Regular,[Drawing.GraphicsUnit]::Pixel)",
+    "$g.DrawString('0000000',$font,[Drawing.Brushes]::White,640,12,[Drawing.StringFormat]::GenericTypographic)",
+    "$g.DrawString('123',$combo,[Drawing.Brushes]::White,358,3,[Drawing.StringFormat]::GenericTypographic)",
+    '$g.FillRectangle([Drawing.Brushes]::Cyan,681,0,1,60)',
+    '$g.FillRectangle([Drawing.Brushes]::DarkRed,324,170,72,10)',
+    '$g.FillRectangle([Drawing.Brushes]::SteelBlue,410,210,54,6)',
+    '$g.FillRectangle([Drawing.Brushes]::White,60,300,640,3)',
+    '$g.Dispose()', '$font.Dispose()', '$combo.Dispose()',
+    '$stream = [IO.MemoryStream]::new()',
+    '$bmp.Save($stream,[Drawing.Imaging.ImageFormat]::Png)',
+    '[Convert]::ToBase64String($stream.ToArray())', '$stream.Dispose()', '$bmp.Dispose()'
+  ].join('\n')], { windowsHide: true, timeout: 15000 });
+  const request = { cmd: 'analyze_base64', id: 1, img: stdout.trim(), opts: { scanJudges: true, scanLineColor: true } };
+  async function observe(exe, overrides = {}, failure) {
+    const env = { ...process.env, RHYTHM_READER_OPENCV: '1', RHYTHM_READER_OPENCV_DIGITS: '1',
+      RHYTHM_READER_OPENCV_EFFECTS: '1', ...overrides };
+    const proc = run(powershell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+      path.join(root, 'plugins/phigros/ocr-worker.ps1'), exe], { env, cwd: s.dir, windowsHide: true, timeout: 20000 });
+    proc.child.stdin.end(JSON.stringify(request) + '\n{"cmd":"quit"}\n');
+    const output = await proc;
+    assert.equal(output.stderr, '');
+    const [ready, frame] = output.stdout.trim().split(/\r?\n/).map(line => JSON.parse(line));
+    assert.equal(ready.ready, true);
+    assert.equal(frame.ok, true, frame.error);
+    for (const message of [ready, frame]) {
+      assert.equal(message.opencvAvailable, !failure, message.opencvError);
+      assert.equal(message.visionPath, failure ? 'fallback+winrt' : 'opencv+winrt');
+      if (failure) assert.match(message.opencvError, failure);
+      else assert.equal(message.opencvError, null);
+    }
+    assert.equal(frame.capMethod, 'obs');
+    assert.equal(frame.templateScoreText, '0000000');
+    assert.ok(frame.timingMs.baseMs > 0);
+    assert.equal(frame.timingMs.opencvTotalMs > 0, !failure);
+    assert.ok(frame.timingMs.totalMs >= frame.timingMs.baseMs);
+    return frame;
+  }
+
+  const full = await observe(built.exePath);
+  assert.equal(full.opencvScoreText, '0000000');
+  assert.equal(full.opencvScoreDigitConfidences.length, 7);
+  assert.deepEqual(full.opencvScoreOccluded, [3]);
+  assert.equal(full.opencvScoreAlt.length, 2);
+  assert.equal(full.opencvComboText, '123');
+  assert.equal(full.opencvComboGroups, 3);
+  assert.equal(full.opencvComboDigitConfidences.length, 3);
+  assert.equal(full.opencvLineColor, 'white');
+  assert.equal(full.opencvBadMarks.length, 1);
+  assert.equal(full.opencvRedCandidates.length, 1);
+  assert.equal(full.opencvFadeMarks.length, 1);
+  const digits = await observe(built.exePath, { RHYTHM_READER_OPENCV_EFFECTS: '0' });
+  assert.equal(digits.opencvScoreText, full.opencvScoreText);
+  assert.equal(digits.timingMs.opencvEffectsMs, 0);
+  assert.equal(digits.opencvBadMarks, undefined);
+  const effects = await observe(built.exePath, { RHYTHM_READER_OPENCV_DIGITS: '0' });
+  assert.deepEqual(effects.opencvBadMarks, full.opencvBadMarks);
+  assert.equal(effects.timingMs.opencvHudMs, 0);
+  assert.equal(effects.opencvScoreText, undefined);
+  await observe(built.exePath, { RHYTHM_READER_OPENCV: '0' }, /RHYTHM_READER_OPENCV=0/);
+  for (const name of ['OpenCvSharpExtern.dll', 'OpenCvSharp.dll']) {
+    const file = path.join(path.dirname(built.exePath), name);
+    fs.renameSync(file, file + '.isolated');
+    try { await observe(built.exePath, {}, new RegExp(name)); }
+    finally { fs.renameSync(file + '.isolated', file); }
+  }
+  const plain = await workerBuilder.buildWorker({ outFile: s.file('纯模板', 'WindowWorker.exe'), enableOpenCv: false });
+  assert.deepEqual(plain.dependencies, []);
+  assert.equal(plain.opencvVersion, null);
+  await observe(plain.exePath, {}, /HAS_OPENCV/);
+  await observe('', {}, /No precompiled worker/);
 });
 
 test('M4 配置：损坏文件保留为 .corrupt.，跳过无效备份并恢复最新合法 .bak', t => {
@@ -601,7 +704,11 @@ test('M4 ZIP：发布清单无开发/用户数据，中文空格路径用包内 
   assert.deepEqual(manifest.plugins.map(plugin => plugin.id), ['phigros']);
   assert.equal(manifest.worker.path, 'plugins/phigros/bin/WindowWorker.exe');
   assert.match(manifest.worker.sha256, /^[0-9a-f]{64}$/);
+  assert.equal(fs.statSync(path.join(packageDir, manifest.worker.path)).size, manifest.worker.size);
   assert.equal(sha256(fs.readFileSync(path.join(packageDir, manifest.worker.path))), manifest.worker.sha256);
+  assert.equal(manifest.worker.config.path, manifest.worker.path + '.config');
+  assert.equal(manifest.worker.opencv.version, opencvVersion);
+  assertWorkerFiles(packageDir, [manifest.worker.config, ...manifest.worker.opencv.files], 'plugins/phigros/bin/');
   for (const font of ['material-symbols', 'roboto', 'jetbrains-mono']) {
     assert.ok(files.some(name => path.basename(name).startsWith(font) && name.endsWith('.woff2')), font);
   }

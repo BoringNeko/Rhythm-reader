@@ -11,8 +11,16 @@ $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 
+$vision = $null
+$visionStatus = @{ visionPath = 'fallback+winrt'; opencvAvailable = $false; opencvError = 'No precompiled worker' }
 if ($args[0]) {
-    [void][Reflection.Assembly]::LoadFrom($args[0])
+    $workerAssembly = [Reflection.Assembly]::LoadFrom($args[0])
+    try {
+        $vision = [Activator]::CreateInstance($workerAssembly.GetType('PhiOpenCv', $true))
+        $visionStatus = $vision.Status()
+    } catch {
+        $visionStatus.opencvError = $_.Exception.GetBaseException().Message
+    }
 } else {
     Add-Type -Path (Join-Path $PSScriptRoot 'WinCap.cs') -ReferencedAssemblies System.Drawing
     Add-Type -Path (Join-Path $PSScriptRoot 'PhiVisionFast.cs') -ReferencedAssemblies System.Drawing
@@ -358,8 +366,15 @@ function Analyze-Bitmap([System.Drawing.Bitmap]$nativeBmp, $opts, [string]$capMe
             try { [PhiVisionFast]::SaveDebugOverlay($workBmp, [string]$opts.debugPath) } catch {}
         }
 
+        $baseMs = $sw.Elapsed.TotalMilliseconds
+        if ($null -ne $vision) {
+            $extra = $vision.Analyze($nativeBmp, $baseMs)
+        } else {
+            $extra = $visionStatus.Clone()
+            $extra.timingMs = @{ baseMs = $baseMs; opencvHudMs = 0; opencvEffectsMs = 0; opencvTotalMs = 0; totalMs = $baseMs }
+        }
         $sw.Stop()
-        return @{
+        $result = @{
             ok = $true
             ms = $sw.ElapsedMilliseconds
             capMethod = $capMethod
@@ -406,12 +421,15 @@ function Analyze-Bitmap([System.Drawing.Bitmap]$nativeBmp, $opts, [string]$capMe
             songSelectJacketHash = $songSelectJacketHash
             songSelectJacketB64 = $songSelectJacketB64
         }
+        foreach ($key in $extra.Keys) { $result[$key] = $extra[$key] }
+        return $result
     } finally {
         if ($ownsWork -and $null -ne $workBmp) { $workBmp.Dispose() }
     }
 }
 
 $readyPayload = @{ ready = $true; languages = @($installedTags.ToArray()) }
+foreach ($key in $visionStatus.Keys) { $readyPayload[$key] = $visionStatus[$key] }
 Write-Output ($readyPayload | ConvertTo-Json -Compress)
 
 while ($true) {
@@ -453,27 +471,64 @@ while ($true) {
             $out = @{ id = $req.id; ok = $true; durationMs = $video.Duration.TotalMilliseconds }
             Write-Output ($out | ConvertTo-Json -Compress)
         }
-        elseif ($cmd -eq 'analyze_video') {
+        elseif (($cmd -in 'analyze_video', 'video-frame') -or
+                ($cmd -eq 'analyze' -and $null -ne $req.timeMs -and !$req.img)) {
             $time = [TimeSpan]::FromMilliseconds([double]$req.timeMs)
             $width = [int]$req.opts.width
             $height = [int][Math]::Round($width * 10 / 16)
+            $crop = $req.crop
+            if ($null -ne $crop) {
+                $source = $clip.GetVideoEncodingProperties()
+                $width = [int]$source.Width
+                $height = [int]$source.Height
+                foreach ($key in 'x', 'y', 'w', 'h') {
+                    $value = $crop.$key
+                    if (($value -isnot [int] -and $value -isnot [long]) -or $value -lt 0 -or $value -gt [int]::MaxValue) {
+                        throw 'Invalid video crop coordinates'
+                    }
+                }
+                if ($crop.w -le 0 -or $crop.h -le 0 -or $crop.x -gt ($width - $crop.w) -or $crop.y -gt ($height - $crop.h)) {
+                    throw 'Video crop outside source frame'
+                }
+                $targetW = [int]$req.opts.width
+                if (!$targetW) { $targetW = $crop.w }
+                $targetH = [Math]::Max(1, [int][Math]::Round($targetW * ([double]$crop.h / $crop.w)))
+                if ($targetW -lt 1 -or $targetW -gt 8192 -or $targetH -gt 8192) { throw 'Invalid video output size' }
+            }
             $op = $video.GetThumbnailAsync($time, $width, $height, [Windows.Media.Editing.VideoFramePrecision]::NearestFrame)
             $frame = Await-WinRT $op ([Windows.Graphics.Imaging.ImageStream])
             $stream = $null
             $bmp = $null
+            $region = $null
+            $scaled = $null
             try {
                 $stream = [System.IO.WindowsRuntimeStreamExtensions]::AsStreamForRead($frame)
                 $bmp = New-Object System.Drawing.Bitmap($stream)
-                $res = Analyze-Bitmap $bmp $req.opts 'replay'
+                if ($null -eq $crop) {
+                    $res = Analyze-Bitmap $bmp $req.opts 'replay'
+                } else {
+                    if ($bmp.Width -ne $width -or $bmp.Height -ne $height) { throw 'Unexpected video frame size' }
+                    $rect = [System.Drawing.Rectangle]::new($crop.x, $crop.y, $crop.w, $crop.h)
+                    $region = $bmp.Clone($rect, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+                    $view = $region
+                    if ($targetW -ne $region.Width) {
+                        $scaled = [System.Drawing.Bitmap]::new($region, $targetW, $targetH)
+                        $view = $scaled
+                    }
+                    if ($req.opts.debugPath) { $req.opts.debugPath = '' }
+                    $res = Analyze-Bitmap $view $req.opts 'replay'
+                }
                 $res.id = $req.id
                 Write-Output ($res | ConvertTo-Json -Compress -Depth 5)
             } finally {
+                if ($null -ne $scaled) { $scaled.Dispose() }
+                if ($null -ne $region) { $region.Dispose() }
                 if ($null -ne $bmp) { $bmp.Dispose() }
                 if ($null -ne $stream) { $stream.Dispose() }
                 $frame.Dispose()
             }
         }
-        elseif ($cmd -eq 'analyze_base64') {
+        elseif ($cmd -in 'analyze_base64', 'analyze') {
             $b64 = [string]$req.img
             $comma = $b64.IndexOf(',')
             if ($comma -ge 0) { $b64 = $b64.Substring($comma + 1) }
@@ -526,3 +581,4 @@ while ($true) {
         Write-Output ($errOut | ConvertTo-Json -Compress)
     }
 }
+if ($null -ne $vision) { $vision.Dispose() }

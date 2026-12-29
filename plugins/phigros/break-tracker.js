@@ -7,11 +7,16 @@ const { NoteTracker, TAP, DRAG, HOLD } = require('./note-tracker');
 function newMarks(tracks, points, now, fading, lifetime) {
   const active = tracks.filter(t => now - t.seen <= lifetime);
   const added = [];
-  for (const [x, y] of points) {
+  for (const [x, y, contour] of points) {
     const match = active.find(t => {
       const dx = Math.abs(t.x - x), dy = Math.abs(t.y - y);
       if (fading) return dx < 53 && dy < 53;
       const elapsed = now - t.seen;
+      if (contour && t.contour && elapsed > 0 && elapsed <= 120) {
+        const turn = Math.abs(contour.angle - t.contour.angle) % 180;
+        if (Math.min(turn, 180 - turn) <= 12 + elapsed * 0.35 &&
+            Math.hypot(dx, dy) <= 16 + elapsed * 0.7) return true;
+      }
       // A moving judgement line can carry one Bad bar several dozen
       // pixels between captures. Never merge two rows in the same frame.
       // Allow a little lateral motion on an established, rotating bar.
@@ -22,12 +27,13 @@ function newMarks(tracks, points, now, fading, lifetime) {
     if (match) {
       if (match.seen !== now) {
         Object.assign(match, { x, y, seen: now });
+        if (contour) match.contour = contour;
       } else if (fading && Math.abs(match.x - x) >= 25 && Math.abs(match.y - y) <= 6) {
         // Two aligned halves of a Flick are evidence even in a short flash.
         match.paired = true;
       }
     } else {
-      const track = { x, y, at: now, seen: now };
+      const track = { x, y, at: now, seen: now, contour };
       active.push(track);
       added.push(track);
     }
@@ -35,16 +41,30 @@ function newMarks(tracks, points, now, fading, lifetime) {
   return { tracks: active, added };
 }
 
+function mergeContours(points, contours, red) {
+  if (red) points = points.filter(([, y]) => y >= 40);
+  if (!Array.isArray(contours) || !contours.length) return points;
+  const merged = points.slice();
+  for (const c of contours) {
+    if (!c || !Number.isFinite(c.x) || !Number.isFinite(c.y) || c.y < 40) continue;
+    if (red && !(c.w >= 32 && c.w <= 100 && c.h >= 3 && c.h <= 16 && c.area >= 100 && c.area <= 750 &&
+        c.aspect >= 4 && c.fillRatio >= 0.58 && c.redness >= 35)) continue;
+    if (merged.some(([x, y]) => Math.abs(x - c.x) < 20 && Math.abs(y - c.y) < 12)) continue;
+    merged.push([c.x, c.y, c]);
+  }
+  return merged;
+}
+
 function joinFragments(tracks, points, now) {
   const merged = [];
-  for (const [x, y] of points) {
+  for (const [x, y, contour] of points) {
     const part = merged.find(([px, py]) => Math.abs(x - px) < 40 && Math.abs(y - py) < 6 &&
       tracks.some(t => now - t.seen <= 100 && Math.abs(t.x - (px + x) / 2) < 15 && Math.abs(t.y - y) < 10));
     if (part) {
       part[0] = (part[0] + x) / 2;
       part[1] = (part[1] + y) / 2;
     } else {
-      merged.push([x, y]);
+      merged.push([x, y, contour]);
     }
   }
   return merged;
@@ -99,6 +119,7 @@ class BreakTracker {
     this.miss = 0;
     this.notes = new NoteTracker();
     this.inferred = 0;
+    this.confirmedDrops = 0;
     this.red = [];
     this.fading = [];
     this.holds = [];
@@ -108,6 +129,7 @@ class BreakTracker {
     this.lastMark = -Infinity;
     this.lastMarkHits = null;
     this.lastRed = -Infinity;
+    this.lastRedMark = null;
     this.lastBlank = -Infinity;
     this.lastScoreSeen = -Infinity;
     this.visibleCombo = 0;
@@ -116,25 +138,80 @@ class BreakTracker {
     this.unmatchedLoss = null;
     this.brokenPeak = false;
     this.lastColoredLine = -Infinity;
+    this.scoreOnlyLoss = false;
+  }
+
+  get confirmedLosses() {
+    return this.bad + Math.max(0, this.miss - this.inferred - Number(this.scoreOnlyLoss));
+  }
+
+  mergedLosses(position, visual = this.bad + this.miss) {
+    if (!position) return visual;
+    // A deficit observed at C belongs to the first C releases. Effects on
+    // later IDs are disjoint, even if those notes have since closed too.
+    let outside = 0;
+    for (const effect of this.notes.effects.values()) {
+      if (effect.index >= position.completed) outside++;
+    }
+    return Math.max(visual, position.losses + Math.min(visual, outside));
+  }
+
+  rollbackScore() {
+    if (this.scoreOnlyLoss) {
+      this.miss = Math.max(0, this.miss - 1);
+      this.unmatchedLoss = null;
+      this.brokenPeak = false;
+      this.scoreOnlyLoss = false;
+    }
+    this.pendingBreak = null;
+    this.pendingFades = [];
+    this.notes.groups = [];
+    this.notes.lastHits = null;
+  }
+
+  limitLosses(upper) {
+    // Only unconfirmed trajectories can be revoked. A red bar or a real
+    // combo reset can precede its chart window by several frames.
+    const excess = Math.min(this.inferred, this.bad + this.miss - Math.max(upper, this.confirmedDrops));
+    if (excess <= 0) return;
+    this.inferred -= excess;
+    this.miss -= excess;
+    // A removed inference must not be debited again by a late effect.
+    let removed = excess;
+    for (const t of this.notes.tracks) {
+      if (!removed || t.result !== 'miss') continue;
+      t.result = 'expired';
+      if (t.noteId) this.notes.results.set(t.noteId, 'expired');
+      removed--;
+    }
   }
 
   claim(mark, approach, effectKind) {
+    const note = approach?.note ?? mark.note;
+    const id = note?.id;
+    const result = this.notes.results.get(id);
+    if (result === 'bad' || result === 'hit' && !this.notes.unscoredPeer(approach) ||
+        (result === 'fade' || this.notes.effects.has(id)) && effectKind !== 'bad') return false;
     if (approach?.result === 'hit') this.notes.swapHit(approach);
     // An effect can wait for combo confirmation past the inference delay.
     // Replace the previous estimate with the newly confirmed judgement.
     if (approach?.result === 'effect') {
       // A red bar can refine a Tap fade once. The fade already claimed the loss.
       if (approach.effectKind !== 'fade' || effectKind !== 'bad') return false;
-      this.miss--;
-    } else if (approach?.result === 'miss') {
-      this.inferred--;
-      this.miss--;
+      this.miss = Math.max(0, this.miss - 1);
+    } else if (approach?.result === 'miss' || result === 'miss' || result === 'fade') {
+      if (result !== 'fade') this.inferred = Math.max(0, this.inferred - 1);
+      this.miss = Math.max(0, this.miss - 1);
     } else if (this.consumeLoss(mark.at)) {
       this.miss--;
     }
     if (approach) {
       this.notes.judge(approach, 'effect');
       if (approach.kind === TAP) approach.effectKind = effectKind;
+    }
+    if (id) {
+      this.notes.results.set(id, effectKind ?? 'miss');
+      this.notes.effects.set(id, { index: note.index, at: mark.at, x: mark.x, y: mark.y });
     }
     return true;
   }
@@ -145,12 +222,19 @@ class BreakTracker {
     const loss = this.unmatchedLoss;
     if (!loss || at < loss.at - 380 || at > loss.confirmedAt + 650) return false;
     this.unmatchedLoss = null;
+    this.scoreOnlyLoss = false;
     return true;
   }
 
-  observe(ocr, now, { combo, dropped, scoreVisible, streak, hits, peak, white, scoreIdle }) {
-    if (!Array.isArray(ocr.badMarks)) return;
+  observe(ocr, now, { combo, dropped, scoreVisible, streak, hits, peak, white, scoreIdle,
+    stalled = scoreIdle && hits !== 0, useCvEffects = true, chart, chartLosses = 0 }) {
+    const cv = useCvEffects && (Array.isArray(ocr.opencvRedCandidates) || Array.isArray(ocr.opencvFadeMarks));
+    if (!Array.isArray(ocr.badMarks) && !cv) return;
     this.available = true;
+    // A verified reset proves one loss. A late effect may change its
+    // classification, so this is a floor on B + M, never an extra Miss.
+    if (dropped) this.confirmedDrops++;
+    this.notes.setChart(chart);
     const tracking = Array.isArray(ocr.noteMarks);
     if (tracking) this.notes.observe(ocr.noteMarks, now);
     if (scoreVisible) this.lastScoreSeen = now;
@@ -158,15 +242,17 @@ class BreakTracker {
     const freshBreak = blank && now - this.lastBlank > 100;
     // A note crossing an existing red bar can split its mask into two
     // fragments. Preserve separate hits if a new combo reset was observed.
-    const split = !freshBreak && ocr.badMarks.length > 1;
-    const points = split ? joinFragments(this.red, ocr.badMarks, now) : ocr.badMarks;
+    const reds = mergeContours(ocr.badMarks || [], cv && ocr.opencvRedCandidates, true);
+    const fades = mergeContours(ocr.fadeMarks || [], cv && ocr.opencvFadeMarks, false);
+    const split = !freshBreak && reds.length > 1;
+    const points = split ? joinFragments(this.red, reds, now) : reds;
     // Without scoring or a combo, fast repeats in the same lane can be
     // distinct misses even when the previous effect just disappeared.
     const lowHits = hits != null && hits < 3;
     const unscored = scoreIdle && this.miss > 0 && !this.visibleCombo && !combo && now - this.lastScoreSeen <= 350;
     const repeatedLoss = unscored && (blank || lowHits);
     const bad = newMarks(this.red, points, now, false, 200);
-    const fade = newMarks(this.fading, ocr.fadeMarks || [], now, true, repeatedLoss ? 60 : 125);
+    const fade = newMarks(this.fading, fades, now, true, repeatedLoss ? 60 : 125);
     this.red = bad.tracks;
     this.fading = fade.tracks;
     this.holds = followHolds(this.holds, ocr.holdMarks, now);
@@ -192,6 +278,9 @@ class BreakTracker {
     if (firstBrokenPeak) this.brokenPeak = true;
     if (ocr.lineColor === 'gold' || ocr.lineColor === 'cyan') this.lastColoredLine = now;
     const protectedLine = !white && !this.miss && !this.bad && now - this.lastColoredLine <= 250;
+    if (combo >= 3 && combo === hits && !white && !dropped && !this.bad) {
+      this.pendingFades = this.pendingFades.filter(mark => !mark.protected && !protectedLine);
+    }
     if (this.visibleCombo && blank && !this.pendingBreak) {
       this.pendingBreak = { at: now, before: this.visibleCombo, hits: this.visibleHits };
     }
@@ -213,35 +302,56 @@ class BreakTracker {
     if (this.unmatchedLoss && (newStreak || now - this.unmatchedLoss.confirmedAt > 650)) this.unmatchedLoss = null;
     const emptyCombo = !combo && (now - this.lastBlank <= 100 || repeatedLoss);
     const interrupted = unseenDrop || emptyCombo || awaitingEffect;
+    if (this.scoreOnlyLoss && (white || shorter || dropped)) this.scoreOnlyLoss = false;
     // Red artwork can outlive the blank. After the streak returns accept
     // only a correction of an existing loss, never another interruption.
-    if (interrupted || this.unmatchedLoss || (combo && this.miss)) {
+    if (interrupted || this.unmatchedLoss || (combo && this.miss) || chartLosses || this.notes.chart || cv && tracking) {
       this.pendingRed = this.pendingRed.filter(mark => {
         if (!unseenDrop && now - mark.seen > 250) return false;
         const approach = this.notes.findApproach(TAP, mark);
+        if (stalled && !combo && (hits !== 0 || tracking || mark.contour)) {
+          if (!approach || approach.moves < 4 || approach.full < 3 || approach.forward < 100) return false;
+          if (mark.seen === mark.at && approach.result !== 'miss') return now - mark.at < 100;
+        }
+        mark.note ??= this.notes.effectNote(TAP, mark, now, approach);
+        if (this.notes.chart && !mark.note) return false;
+        if (mark.contour && !unseenDrop && !this.unmatchedLoss) {
+          const strongTap = approach && approach.moves >= 4 && approach.forward >= 90;
+          if (!strongTap && !(mark.contour.redness >= 60 && (approach || mark.note?.id))) return now - mark.at < 160;
+        }
         const correction = approach?.effectKind === 'fade' || (this.inferred &&
           (approach?.result === 'miss' || approach?.result === 'hit'));
-        if (!interrupted && !this.unmatchedLoss && !correction) return true;
+        if (!interrupted && !this.unmatchedLoss && !correction && !mark.note?.id &&
+            (!approach || protectedLine || !this.miss && !chartLosses)) return true;
+        // A rotating line carries a single red bar through several lanes.
+        // A distinct Tap, a simultaneous bar or a new reset keeps its slot.
+        const prior = this.lastRedMark;
+        if (prior && !unseenDrop && !approach && mark.at > prior.seen && mark.at - prior.at <= 240 &&
+            Math.hypot(mark.x - prior.x, mark.y - prior.y) <= 15 + (mark.at - prior.seen) * 0.5) {
+          this.lastRedMark = mark;
+          return false;
+        }
         if (!this.claim(mark, approach, 'bad')) return false;
         this.bad++;
+        this.lastRedMark = mark;
         this.lastRed = Math.max(this.lastRed, mark.at);
         this.lastMark = now;
-        this.lastMarkHits = hits;
         return false;
       });
     }
     if (interrupted) {
-      this.confirmFades(now, streak, unseenDrop, hits);
+      this.confirmFades(now, streak, unseenDrop, hits, protectedLine, white, scoreIdle);
       // A release often occurs during hit effects. While scoring, require
       // a fresh interruption so artwork cannot add to a previous loss.
       const freshLoss = this.unmatchedLoss || ((awaitingEffect || unseenDrop) && this.lastMark < (this.pendingBreak?.at ?? now) - 100);
       const requireHead = !scoreIdle && !freshLoss;
       // Moving gold lines can fade across lanes just like missed Drags.
       // Before the first loss, require a matching note or a combo break.
-      const verifyDrag = tracking && !freshLoss && !this.bad && !this.miss;
+      const verifyDrag = tracking && !white && !freshLoss && !this.bad && !this.miss;
       for (const note of [...this.holds, ...this.drags]) {
         if (!note.confirmed || note.counted || now - note.seen > 55 || now - note.at > 120) continue;
         const kind = note.position == null ? HOLD : DRAG;
+        if (protectedLine && !unseenDrop && !chartLosses && (kind === DRAG || tracking || ocr.goldPx || ocr.cyanPx)) continue;
         const approach = this.notes.findApproach(kind, note);
         if (requireHead && !approach) continue;
         // Reject fragments before claiming a provisional loss. A moving
@@ -252,11 +362,11 @@ class BreakTracker {
         if (tracking && kind === HOLD && !approach && this.holds.some(other =>
           other !== note && other.counted && other.axis === note.axis &&
           note.at > other.at && note.at - other.seen < 160)) continue;
-        this.claim(note, approach);
+        note.note = this.notes.effectNote(kind, note, now, approach);
+        if (this.notes.chart && !note.note || !this.claim(note, approach)) continue;
         this.miss++;
         this.lastMark = now;
       }
-      if (this.lastMark === now) this.lastMarkHits = hits;
     }
 
     if (tracking) {
@@ -273,7 +383,6 @@ class BreakTracker {
         }
         this.inferred += missing;
         this.lastMark = now;
-        this.lastMarkHits = hits;
       }
     }
 
@@ -286,14 +395,19 @@ class BreakTracker {
     // is irreversible, even when the next streak catches up with the old.
     if (unseenDrop && this.lastMark !== now) {
       this.miss++;
+      this.scoreOnlyLoss = Boolean(firstBrokenPeak && !shorter && !dropped && !white);
       this.lastMark = now;
-      this.lastMarkHits = hits;
       this.unmatchedLoss = { at: pending?.at ?? now, confirmedAt: now };
     }
-    if (this.lastMark === now) this.pendingBreak = null;
+    if (this.lastMark === now) {
+      // An effect can cover the score. Keep the hit count just before the
+      // blank so the next legible streak can corroborate the same break.
+      this.lastMarkHits = hits ?? pending?.hits ?? this.notes.lastHits ?? this.visibleHits;
+      this.pendingBreak = null;
+    }
   }
 
-  confirmFades(now, streak, unseenDrop, hits) {
+  confirmFades(now, streak, unseenDrop, hits, protectedLine, white, scoreIdle) {
     const waiting = [];
     const previous = this.lastMark;
     const hasTrail = this.pendingFades.some(mark => mark.paired || mark.seen > mark.at);
@@ -302,6 +416,20 @@ class BreakTracker {
       // Brief blue rims also occur on successful hits. A still-growing
       // streak rules out a stale flash outside a burst of losses.
       const weak = !mark.paired && mark.seen - mark.at < 40;
+      if (mark.contour && weak) {
+        waiting.push(mark);
+        continue;
+      }
+      mark.protected ||= protectedLine;
+      if (mark.protected && !white && !unseenDrop) {
+        if (hits != null && mark.hits != null && hits > mark.hits) continue;
+        const persistent = mark.paired || mark.seen - mark.at >= 80;
+        const stalled = hits === mark.hits && (scoreIdle || now - mark.at >= 120);
+        if (!persistent || !stalled) {
+          waiting.push(mark);
+          continue;
+        }
+      }
       // An earlier flash can be a late successful hit. A synchronized
       // advancing streak across it rules out an additional interruption.
       if (!mark.paired && this.visibleCombo >= 8 && this.visibleCombo === streak &&
@@ -326,7 +454,11 @@ class BreakTracker {
         if (now - mark.at <= 100) waiting.push(mark);
         continue;
       }
-      if (!this.claim(mark, this.notes.findApproach(null, mark), 'fade')) continue;
+      const approach = this.notes.findApproach(null, mark);
+      mark.note = this.notes.effectNote(null, mark, now, approach);
+      if (this.notes.chart && !mark.note) continue;
+      if (mark.contour && !approach && !unseenDrop && !mark.note?.id) continue;
+      if (!this.claim(mark, approach, 'fade')) continue;
       this.miss++;
       this.lastMark = now;
     }

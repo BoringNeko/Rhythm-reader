@@ -174,8 +174,23 @@ function createChartStore({ dataDir, catalog, fetchImpl = (...args) => fetch(...
       const bytes = fs.readFileSync(file);
       if (hash('sha256', bytes) + '.json' !== entry.file) return null;
       const chart = JSON.parse(bytes);
-      if (chart.schemaVersion !== 1 || !Number.isSafeInteger(chart.totalNotes) || chart.totalNotes <= 0 ||
-          chart.hitTimesMs.length !== chart.totalNotes || chart.closeTimesMs.length !== chart.totalNotes) return null;
+      const n = chart.totalNotes;
+      const complete = values => Array.isArray(values) && values.length === n;
+      if (![1, 2].includes(chart.schemaVersion) || !Number.isSafeInteger(n) || n <= 0 ||
+          ![chart.hitTimesMs, chart.closeTimesMs, chart.startTimesMs, chart.types].every(complete)) return null;
+      for (let i = 0; i < n; i++) {
+        const end = chart.hitTimesMs[i];
+        if (!Number.isSafeInteger(end) || end < chart.hitTimesMs[i - 1] || chart.closeTimesMs[i] !== end + 180 ||
+            !Number.isSafeInteger(chart.startTimesMs[i]) || chart.startTimesMs[i] > end) return null;
+      }
+      const openings = chart.startTimesMs.map(ms => ms - 180).sort((a, b) => a - b);
+      if (chart.schemaVersion === 1) {
+        chart.openTimesMs = openings;
+        chart.noteIds = null;
+      } else if (![chart.openTimesMs, chart.noteOpenMs, chart.noteIds, chart.positionXs].every(complete) ||
+          new Set(chart.noteIds).size !== n || chart.noteIds.some(id => !/^\d+:[AB]:\d+$/.test(id)) ||
+          chart.noteOpenMs.some((ms, i) => ms !== chart.startTimesMs[i] - 180) ||
+          chart.openTimesMs.some((ms, i) => ms !== openings[i])) return null;
       for (const field of ['key', 'songId', 'difficulty', 'variant', 'totalNotes', 'gameVersion', 'commit', 'sha256', 'md5', 'blobSha']) {
         if (entry[field] !== chart[field]) return null;
       }
@@ -269,7 +284,7 @@ function createChartStore({ dataDir, catalog, fetchImpl = (...args) => fetch(...
         const item = items[cursor++];
         job.currentItem = item.path;
         const entry = index.get(item.key);
-        if (sameSource(entry, item, source) && readTimeline(entry)) {
+        if (sameSource(entry, item, source) && readTimeline(entry)?.schemaVersion === 2) {
           job.skipped++;
         } else {
           try {
@@ -363,7 +378,8 @@ function createChartStore({ dataDir, catalog, fetchImpl = (...args) => fetch(...
         const bytes = await fs.promises.readFile(file);
         const chart = decode(bytes, item, null, gameVersion);
         const entry = index.get(item.key);
-        if (entry?.sha256 === chart.sha256 && (!gameVersion || entry.gameVersion === gameVersion) && readTimeline(entry)) {
+        if (entry?.sha256 === chart.sha256 && (!gameVersion || entry.gameVersion === gameVersion) &&
+            readTimeline(entry)?.schemaVersion === 2) {
           result.skipped++;
           return;
         }
