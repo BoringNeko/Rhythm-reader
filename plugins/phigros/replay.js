@@ -6,15 +6,17 @@ const readline = require('node:readline');
 const { parseArgs } = require('node:util');
 const { PhigrosReader } = require('./reader');
 const { PhigrosCatalog } = require('./catalog');
+const { createChartStore } = require('./chart-store');
+const { attachChartTimeline } = require('./index');
 
 const usage = `用法  node plugins/phigros/replay.js 录屏.mp4 [--notes 1142] [--fps 30] [--trace 采集.jsonl] [--expect P,G,B,M]
       node plugins/phigros/replay.js 采集.jsonl [--notes 1142] [--expect P,G,B,M]
-输入为单曲游戏画面或已保存的采集记录。--notes 指定物量，--expect 仅用于核对结果。`;
-const runtimeDir = path.resolve(__dirname, '../../data/runtime');
+输入为单曲游戏画面或已保存的采集记录。--notes 指定物量，--expect 仅用于核对结果。
+--chart-timeline 启用本地时间轴，--no-chart-timeline 关闭（默认）。--data-dir 指定只读曲库及谱面缓存目录。`;
 const startTime = 10000; // Match wall-clock based initial OCR polling intervals.
 
-function localCatalog() {
-  const catalog = new PhigrosCatalog({ dataDir: path.resolve(__dirname, '../../data'), runtimeDir, loadOnly: true });
+function localCatalog(dataDir, runtimeDir) {
+  const catalog = new PhigrosCatalog({ dataDir, runtimeDir, loadOnly: true });
   // Expose only lookups. Replays must never learn covers or write chart data.
   return {
     matchSong: catalog.matchSong.bind(catalog),
@@ -58,7 +60,8 @@ function snapshot(update, timeMs) {
 }
 
 async function main() {
-  const { values, positionals } = parseArgs({ allowPositionals: true, options: {
+  const { values, positionals } = parseArgs({ allowPositionals: true, allowNegative: true, options: {
+    'chart-timeline': { type: 'boolean', default: false }, 'data-dir': { type: 'string' },
     fps: { type: 'string', default: '30' }, notes: { type: 'string' },
     expect: { type: 'string' }, trace: { type: 'string' }, help: { type: 'boolean' }
   } });
@@ -77,9 +80,13 @@ async function main() {
   }
   const expected = values.expect?.split(',').map(Number);
   const inputTrace = path.extname(file).toLowerCase() === '.jsonl';
+  const dataDir = path.resolve(values['data-dir'] ?? path.resolve(__dirname, '../../data'));
+  const runtimeDir = path.join(dataDir, 'runtime');
+  const enabled = values['chart-timeline'];
+  const catalog = !notes || enabled ? localCatalog(dataDir, runtimeDir) : null;
   let frames = 0, timeMs = 0, live = null, result = null;
   const reader = new PhigrosReader({
-    runtimeDir, fixedTotalNotes: notes, catalog: notes ? null : localCatalog(),
+    runtimeDir, fixedTotalNotes: notes, catalog,
     onStateUpdate(update) {
       if (update.phase === 'playing') {
         live = snapshot(update, timeMs);
@@ -89,6 +96,7 @@ async function main() {
       }
     }
   });
+  if (enabled) attachChartTimeline(reader, createChartStore({ dataDir, catalog }));
   const trace = values.trace ? fs.openSync(values.trace, 'wx') : null;
   try {
     const stream = inputTrace ? traceFrames(file) : videoFrames(reader, file, fps);
@@ -97,7 +105,11 @@ async function main() {
       reader._processAnalysis(frame.ocr, startTime + timeMs);
       frames++;
       if (trace !== null) {
-        const record = { ...frame, notes: reader.lockedTotalNotes, phase: reader.phase, live, result };
+        const sync = reader.chartSync;
+        const record = { ...frame, notes: reader.lockedTotalNotes, phase: reader.phase, live, result,
+          runStartedAt: reader.runStartedAt, playStatus: reader.status.lastRaw?.playStatus,
+          chart: sync ? { key: sync.timeline?.key ?? null, synced: sync.synced, chartTimeMs: sync.chartTimeMs,
+            losses: reader.chartPosition?.losses ?? 0 } : null };
         fs.writeSync(trace, JSON.stringify(record) + '\n');
       }
     }

@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "baseDir": ".",
+  "instructions": "将 baseDir 指向只读录屏副本目录；先确认游戏客户区裁剪和时间轴。null 表示待核对。真值不得从待测输出生成。",
+  "samples": [
+    {
+      "id": "cthugha-restarts",
+      "file": "2026-12-28 16-17-45.mp4",
+      "focus": ["四次零分重开", "旧 Miss 清除", "AP 恢复", "局次与谱面保留"],
+      "startMs": 0, "endMs": 42000, "crop": null, "cropStatus": "待核对",
+      "song": "Cthugha", "notes": 1333,
+      "samplingRates": ["60", "30-even", "30-odd", "10"],
+      "expectedRestartsMs": [4600, 13800, 24700, 38200],
+      "expected": null, "truthStatus": "待核对"
+    },
+    {
+      "id": "hold-idle",
+      "file": "2026-12-27 22-24-53.mp4",
+      "focus": ["Hold 漏键", "保留已有 Miss", "静置不误重开"],
+      "startMs": 55900, "endMs": 150900, "crop": null, "cropStatus": "待核对",
+      "song": null, "notes": null,
+      "samplingRates": ["60", "30-even", "30-odd", "10"],
+      "expectedRestartsMs": [], "expected": null, "truthStatus": "待核对"
+    },
+    {
+      "id": "ap-motion-1", "file": "2026-12-28 15-25-11.mp4",
+      "focus": ["AP 稳定性", "运动金线", "长条"],
+      "startMs": 0, "endMs": null, "crop": null, "cropStatus": "待核对",
+      "song": null, "notes": null,
+      "knownCharts": [{"title": "Fractured Angel", "notes": 1084, "assignmentStatus": "待核对"}],
+      "samplingRates": ["60", "30-even", "30-odd", "10"],
+      "expectedRestartsMs": null, "expected": null, "truthStatus": "待核对"
+    },
+    {
+      "id": "ap-motion-2", "file": "2026-12-28 15-28-43.mp4",
+      "focus": ["AP 稳定性", "长条", "判定切换"],
+      "startMs": 0, "endMs": null, "crop": null, "cropStatus": "待核对",
+      "song": null, "notes": null,
+      "samplingRates": ["60", "30-even", "30-odd", "10"],
+      "expectedRestartsMs": null, "expected": null, "truthStatus": "待核对"
+    },
+    {
+      "id": "ap-motion-3", "file": "2026-12-28 15-32-23.mp4",
+      "focus": ["AP 稳定性", "长条", "判定切换"],
+      "startMs": 0, "endMs": null, "crop": null, "cropStatus": "待核对",
+      "song": null, "notes": null,
+      "samplingRates": ["60", "30-even", "30-odd", "10"],
+      "expectedRestartsMs": null, "expected": null, "truthStatus": "待核对"
+    },
+    {
+      "id": "good-and-breaks", "file": "2026-12-27 20-45-57.mp4",
+      "focus": ["Good 跳变", "AP/FC 误降", "Bad/Miss 偏差"],
+      "startMs": 0, "endMs": null, "crop": null, "cropStatus": "待核对",
+      "song": null, "notes": null,
+      "samplingRates": ["60", "30-even", "30-odd", "10"],
+      "expectedRestartsMs": null, "expected": null, "truthStatus": "待核对"
+    }
+  ]
+}

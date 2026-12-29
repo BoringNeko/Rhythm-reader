@@ -253,3 +253,57 @@ export interface LegacyImportResult {
   importedCatalogCount: number;
   error?: string | null;
 }
+
+export type ChartDifficulty = 'EZ' | 'HD' | 'IN' | 'AT' | 'SP';
+
+export interface ChartDifficultySummary {
+  difficulty: ChartDifficulty;
+  total: number;
+  downloaded: number;
+  pending: number;
+  estimatedBytes: number;
+}
+
+export interface ChartSourceInfo {
+  repo: string;
+  branch: string;
+  commit: string | null;
+  gameVersion: string | null;
+  manifestReady: boolean;
+  manifestFetchedAt: number | null;
+  manifestError: string | null;
+}
+
+export interface ChartDownloadTask {
+  state: 'idle' | 'running' | 'completed' | 'cancelled' | 'failed';
+  difficulties: ChartDifficulty[];
+  total: number;
+  completed: number;
+  downloaded: number;
+  skipped: number;
+  failed: number;
+  bytesDownloaded: number;
+  estimatedBytes: number;
+  currentItem: string | null;
+  error: string | null;
+  failedItems?: Array<{ key: string; error: string }>;
+}
+
+export interface ChartStatusResponse {
+  game: string;
+  source: ChartSourceInfo;
+  difficulties: ChartDifficultySummary[];
+  cache: {
+    count: number;
+    bytes: number;
+  };
+  task: ChartDownloadTask;
+}
+
+export interface ChartImportResult {
+  ok: boolean;
+  imported: number;
+  skipped: number;
+  failed: number;
+  error?: string | null;
+}

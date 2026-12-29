@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { useReaderStore } from '@/stores/reader';
 import MdIcon from '@/components/MdIcon.vue';
 
@@ -8,6 +8,10 @@ const store = useReaderStore();
 const manifest = computed(() => store.activeManifest);
 
 const fixedNotesInput = ref(0);
+const chartTimelineEnabled = computed(
+  () => store.config.pluginSettings?.[store.activeGameId]?.chartTimelineEnabled !== false,
+);
+const cachedChartsCount = computed(() => store.chartsStatus?.cache.count ?? null);
 
 watch(
   () => store.config.pluginSettings?.[store.activeGameId]?.fixedTotalNotes,
@@ -17,6 +21,12 @@ watch(
   { immediate: true },
 );
 
+onMounted(() => {
+  if (manifest.value?.capabilities?.charts || store.activeGameId === 'phigros') {
+    void store.loadChartsStatus(false, true);
+  }
+});
+
 const capabilityLabels: Record<string, string> = {
   score: '实时分数',
   combo: '实时连击',
@@ -24,6 +34,7 @@ const capabilityLabels: Record<string, string> = {
   progress: '曲目进度',
   settlement: '结算确认',
   catalog: '内置曲库',
+  charts: '谱面时间轴',
 };
 
 const inputLabels: Record<string, string> = {
@@ -49,6 +60,20 @@ function applyFixedNotes() {
   if (store.isRunning) {
     void store.startRecognition({ fixedTotalNotes: safe });
   }
+}
+
+function toggleChartTimeline(enabled: boolean) {
+  const currentSettings = store.config.pluginSettings ?? {};
+  const gameKey = store.activeGameId;
+  void store.updateConfig({
+    pluginSettings: {
+      ...currentSettings,
+      [gameKey]: {
+        ...(currentSettings[gameKey] ?? {}),
+        chartTimelineEnabled: enabled,
+      },
+    },
+  });
 }
 </script>
 
@@ -136,9 +161,9 @@ function applyFixedNotes() {
         </div>
       </section>
 
-      <section v-if="manifest.settings?.fixedTotalNotes" class="surface-section">
+      <section v-if="manifest.settings?.fixedTotalNotes || manifest.settings?.chartTimelineEnabled" class="surface-section">
         <h2 class="md-title-medium section-title">插件设置</h2>
-        <div class="setting-row">
+        <div v-if="manifest.settings?.fixedTotalNotes" class="setting-row">
           <div class="setting-info">
             <label for="fixed-notes-input" class="md-body-medium">固定谱面物量</label>
             <span class="md-label-medium muted">设为 0 时按曲库与分数自动校准</span>
@@ -154,6 +179,19 @@ function applyFixedNotes() {
               @change="applyFixedNotes"
             />
           </div>
+        </div>
+        <div v-if="manifest.settings?.chartTimelineEnabled || manifest.capabilities?.charts" class="setting-row">
+          <div class="setting-info">
+            <label for="sw-chart-timeline" class="md-body-medium">谱面时间轴辅助</label>
+            <span class="md-label-medium muted mono-nums">
+              {{ cachedChartsCount !== null ? `已缓存 ${cachedChartsCount} 份本地谱面` : '仅使用本地已缓存谱面' }}
+            </span>
+          </div>
+          <v-switch
+            id="sw-chart-timeline"
+            :model-value="chartTimelineEnabled"
+            @update:model-value="v => toggleChartTimeline(Boolean(v))"
+          />
         </div>
       </section>
     </div>

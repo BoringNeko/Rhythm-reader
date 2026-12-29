@@ -771,6 +771,9 @@ test('only a synchronized chart for this run can supplement visual losses', () =
   }
   supply = frame => ({ ...frame, synced: true, completedNotes: 22 });
   send();
+  assert.deepEqual([last.perfect, last.bad, last.miss, last.playStatus], [20, 0, 0, 'AP']);
+  assert.equal(reader.chartPosition, null);
+  send();
   assert.deepEqual([last.perfect, last.bad, last.miss, last.playStatus], [20, 0, 2, 'PLAYING']);
   supply = () => { throw new Error('timeline unavailable'); };
   send(20000, { comboInk: 0, badMarks: [[110, 300]], fadeMarks: [[510, 260], [545, 260]] });

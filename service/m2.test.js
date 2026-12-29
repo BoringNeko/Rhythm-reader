@@ -17,7 +17,7 @@ const defaults = {
   showRoi: false, rememberSource: true, source: null, autoReconnect: true, autoFallback: true,
   minimizeToTray: true, startMinimized: false, autoStartRecognition: false,
   obsUrl: 'ws://127.0.0.1:4455', fallbackObsSource: '',
-  pluginSettings: { phigros: { fixedTotalNotes: 0 } }, obsPasswordConfigured: false
+  pluginSettings: { phigros: { fixedTotalNotes: 0, chartTimelineEnabled: true } }, obsPasswordConfigured: false
 };
 const selection = { game: 'phigros', source: { type: 'wgc', title: 'M2 isolated capture' } };
 // A locally generated black 1x1 JPEG; no recording or external image is used.
@@ -246,6 +246,35 @@ test('M2 config: defaults expose settings and only credential presence', { timeo
   assert.equal(Object.hasOwn(saved, 'obsPassword'), false);
 });
 
+test('P2 partial chart settings keep the existing note count and capture session offline', { timeout: 10000 }, async t => {
+  const context = await fixture(t, dataDir => {
+    fs.writeFileSync(path.join(dataDir, 'config.json'), JSON.stringify({ pluginSettings: { phigros: { fixedTotalNotes: 1000 } } }));
+  });
+  const upstream = t.mock.method(globalThis, 'fetch', async () => { throw new Error('offline'); });
+  const plugin = context.service.game('phigros');
+  const session = plugin.session;
+  t.mock.method(plugin, 'session', options => {
+    const reader = session(options);
+    reader.start = async config => { reader.config = config; reader.running = true; };
+    return reader;
+  });
+  await context.api('start', { method: 'POST', body: selection });
+  const reader = context.service.reader;
+  assert.equal(typeof reader.getChartPosition, 'function');
+  const changed = await context.api('config', { method: 'PATCH', body: {
+    pluginSettings: { phigros: { chartTimelineEnabled: false } }
+  } });
+  assert.deepEqual(changed.pluginSettings.phigros, { fixedTotalNotes: 1000, chartTimelineEnabled: false });
+  assert.equal(reader.getChartPosition, undefined);
+  await context.api('start', { method: 'POST', body: { chartTimelineEnabled: true } });
+  assert.equal(typeof reader.getChartPosition, 'function');
+  assert.equal(context.service.reader, reader);
+  assert.equal((await context.api('charts/status')).source.manifestReady, false);
+  assert.equal(upstream.mock.callCount(), 0);
+  await context.reopen();
+  assert.deepEqual((await context.api('config')).pluginSettings, changed.pluginSettings);
+});
+
 test('M2 config: invalid fields return 400 and never partially save valid siblings', { timeout: 10000 }, async t => {
   const context = await fixture(t);
   const file = path.join(context.dataDir, 'config.json');
@@ -257,6 +286,8 @@ test('M2 config: invalid fields return 400 and never partially save valid siblin
     { obsSecretId: 'untrusted' }, { obsUrl: 'http://127.0.0.1:4455' },
     { obsUrl: 'ws://user:password@127.0.0.1:4455' },
     { pluginSettings: { phigros: { fixedTotalNotes: -1 } } },
+    { pluginSettings: { phigros: {} } },
+    { pluginSettings: { phigros: { chartTimelineEnabled: 1 } } },
     { pluginSettings: { phigros: { fixedTotalNotes: 100, unknown: true } } }
   ];
   for (const fields of invalid) {
@@ -360,7 +391,8 @@ test('M2 config: valid changes use one atomic rename and survive reopening', { t
   const updated = await context.api('config', { method: 'PATCH', body: changes });
   spy.mock.restore();
   assert.equal(renames, 1);
-  assert.deepEqual(updated, { ...defaults, ...changes });
+  assert.deepEqual(updated, { ...defaults, ...changes,
+    pluginSettings: { phigros: { fixedTotalNotes: 1333, chartTimelineEnabled: true } } });
   assert.equal(fs.readdirSync(context.dataDir).some(name => name.startsWith('config.json.')), false);
   await context.reopen();
   assert.deepEqual(await context.api('config'), updated);

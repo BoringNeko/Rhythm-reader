@@ -1,12 +1,21 @@
 <script setup lang="ts">
-import { onMounted, watch } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { useReaderStore } from '@/stores/reader';
 import MdIcon from '@/components/MdIcon.vue';
+import ChartDownloadDialog from '@/components/ChartDownloadDialog.vue';
 
 const store = useReaderStore();
 
-const difficulties = ['', 'EZ', 'HD', 'IN', 'AT'];
+const difficulties = ['', 'EZ', 'HD', 'IN', 'AT', 'SP'];
+const chartDialogOpen = ref(false);
 let searchTimer: number | null = null;
+
+const supportsCharts = computed(
+  () => Boolean(store.activeManifest?.capabilities?.charts) || store.activeGameId === 'phigros',
+);
+
+const chartTask = computed(() => store.chartsStatus?.task ?? null);
+const isDownloadingCharts = computed(() => chartTask.value?.state === 'running');
 
 function formatDuration(sec?: number | null): string {
   if (!sec || !Number.isFinite(sec)) return '—';
@@ -32,6 +41,9 @@ watch(
 
 onMounted(() => {
   void store.loadCatalog();
+  if (supportsCharts.value) {
+    void store.loadChartsStatus(false, true);
+  }
 });
 </script>
 
@@ -43,15 +55,30 @@ onMounted(() => {
         <span class="md-label-medium muted mono-nums">{{ store.catalog.length }} 首</span>
       </div>
 
-      <button
-        type="button"
-        class="tonal-btn md-label-large"
-        :disabled="store.catalogSyncing"
-        @click="store.syncCatalog()"
-      >
-        <MdIcon name="cloud_sync" :size="18" />
-        <span>{{ store.catalogSyncing ? '正在同步...' : '在线同步' }}</span>
-      </button>
+      <div class="header-actions">
+        <button
+          v-if="supportsCharts"
+          type="button"
+          class="outlined-btn md-label-large"
+          @click="chartDialogOpen = true"
+        >
+          <MdIcon :name="isDownloadingCharts ? 'downloading' : 'download'" :size="18" />
+          <span v-if="isDownloadingCharts && chartTask" class="mono-nums">
+            下载中 {{ chartTask.completed }}/{{ chartTask.total }}
+          </span>
+          <span v-else>下载谱面</span>
+        </button>
+
+        <button
+          type="button"
+          class="tonal-btn md-label-large"
+          :disabled="store.catalogSyncing"
+          @click="store.syncCatalog()"
+        >
+          <MdIcon name="cloud_sync" :size="18" />
+          <span>{{ store.catalogSyncing ? '正在同步...' : '在线同步' }}</span>
+        </button>
+      </div>
     </header>
 
     <div
@@ -113,7 +140,7 @@ onMounted(() => {
 
           <div class="diff-table">
             <div
-              v-for="diff in ['EZ', 'HD', 'IN', 'AT']"
+              v-for="diff in ['EZ', 'HD', 'IN', 'AT', 'SP']"
               v-show="song.levels?.[diff] !== undefined || song.notes?.[diff] !== undefined"
               :key="diff"
               class="diff-cell"
@@ -130,6 +157,8 @@ onMounted(() => {
         </li>
       </ul>
     </section>
+
+    <ChartDownloadDialog v-if="supportsCharts" v-model="chartDialogOpen" />
   </div>
 </template>
 
@@ -148,7 +177,33 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 12px;
+}
+
+.header-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.outlined-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  padding: 0 18px;
+  border: 1px solid var(--md-sys-color-outline);
+  border-radius: var(--md-sys-shape-full);
+  background: transparent;
+  color: var(--md-sys-color-primary);
+  cursor: pointer;
+}
+
+.outlined-btn:hover:not(:disabled) {
+  background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
 .header-title {

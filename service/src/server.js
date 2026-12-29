@@ -101,6 +101,7 @@ async function route(service, req) {
         case 'state': return service.state;
         case 'metrics': return service.metrics();
         case 'games': return Array.from(service.plugins.values(), p => p.manifest);
+        case 'charts/status': return service.chartsStatus(get('game'), { refresh: get('refresh') === '1' });
         case 'catalog': {
           const plugin = service.game(get('game'));
           if (get('summary') === '1' && plugin.summary) return plugin.summary();
@@ -117,6 +118,13 @@ async function route(service, req) {
     }
     if (req.method === 'PATCH' && action === 'config') return service.control('config', await body(req));
     if (req.method === 'POST') {
+      if (['charts/download', 'charts/cancel', 'charts/import'].includes(action)) {
+        const input = await body(req);
+        const game = get('game') ?? input.game;
+        if (action === 'charts/download') return service.chartsDownload(game, input);
+        if (action === 'charts/cancel') return service.chartsCancel(game);
+        return service.chartsImport(game, input);
+      }
       if (action === 'preview') {
         const input = await body(req);
         return input.once === true ? service.requestPreview() : service.configurePreview(input);

@@ -612,6 +612,8 @@ class PhigrosReader {
 
   reconnect() {
     if (!this.running) return;
+    this.pendingChartLoss = null;
+    this.chartSync?.onReconnect(this.frameTime);
     clearTimeout(this.retryTimer);
     this.windowWorker.stop();
     this.status.reconnects++;
@@ -638,6 +640,8 @@ class PhigrosReader {
   }
 
   _switchSource(method) {
+    this.pendingChartLoss = null;
+    this.chartSync?.onSourceSwitch(this.frameTime);
     // A late OBS response must not advance the solver after WGC takes over.
     this.sourceId++;
     clearTimeout(this.loopTimer);
@@ -863,6 +867,8 @@ class PhigrosReader {
       const password = this.config.obsPassword;
       this.status.lastError = password && err.message.includes(password) ? 'OBS 采集失败，请检查连接设置' : err.message;
       this.status.connected = false;
+      this.pendingChartLoss = null;
+      this.chartSync?.onReconnect(this.frameTime);
       this.fpsWindow = [];
       this.onPreviewReset?.();
       this.onConnection?.();
@@ -1240,6 +1246,7 @@ class PhigrosReader {
     this.scoreDecoder = new ScoreDecoder();
     this.breakTracker = new BreakTracker();
     this.chartPosition = null;
+    this.pendingChartLoss = null;
     this.liveJudges = null;
     this.hasBrokenCombo = false;
     this.playStatus = 'PLAYING';
@@ -1332,7 +1339,7 @@ class PhigrosReader {
       }
       this.maxCombo = Math.max(this.maxCombo, decoded.peak);
       if (decoded.peak < hits) this.hasBrokenCombo = true;
-      if (this.hasBrokenCombo) this.playStatus = 'PLAYING';
+      if (this.hasBrokenCombo || this.chartPosition?.losses) this.playStatus = 'PLAYING';
       else this.playStatus = decoded.good ? 'FC' : 'AP';
     } else if (this.hasBrokenCombo) {
       this.playStatus = 'PLAYING';
@@ -1343,7 +1350,10 @@ class PhigrosReader {
   // Optional synchronous chart provider. Return the frame identity below,
   // synced: true and completedNotes, counting only closed judgement windows
   // (including Hold releases). A progress percentage cannot supply this.
-  _observeChart(now) {
+  _observeChart(now, bar, combo) {
+    if (this.settlementLocked) return;
+    const pending = this.pendingChartLoss;
+    this.pendingChartLoss = null;
     const song = this.lockedEntry?.id || this.lockedTitle;
     const difficulty = this.lockedDiff;
     const totalNotes = this.lockedTotalNotes;
@@ -1351,12 +1361,17 @@ class PhigrosReader {
     if (previous && (previous.song !== song || previous.difficulty !== difficulty || previous.totalNotes !== totalNotes)) {
       this.chartPosition = null;
     }
-    if (!song || !difficulty || !totalNotes || this.pendingScore || !this.breakTracker.available) return;
+    if (!song || !difficulty || !totalNotes || this.pendingScore) return;
     if (!this.liveJudges && this.curScore !== 0) return;
     const runStartedAt = this.runStartedAt;
+    const hits = this.liveJudges ? this.liveJudges.perfect + this.liveJudges.good : 0;
+    const explained = Math.max(this.chartPosition?.losses ?? 0, this.breakTracker.bad + this.breakTracker.miss);
     let position;
     try {
-      position = this.getChartPosition({ song, difficulty, totalNotes, runStartedAt, now });
+      position = this.getChartPosition({ song, difficulty, totalNotes, runStartedAt, now,
+        songId: this.lockedEntry?.id, title: this.lockedTitle, gameVersion: this.lockedEntry?.gameVersion,
+        durationSec: this.lockedEntry?.durationSec, losses: explained,
+        hasProgressBar: bar != null, progressRatio: bar, hits, combo, scoreChanged: this.lastScoreChangeAt === now });
     } catch {
       return;
     }
@@ -1364,18 +1379,26 @@ class PhigrosReader {
         position.runStartedAt !== runStartedAt || position.now !== now || position.totalNotes !== totalNotes) return;
     const completed = position.completedNotes;
     if (!Number.isInteger(completed) || completed < 0 || completed > totalNotes) return;
-    const hits = this.liveJudges ? this.liveJudges.perfect + this.liveJudges.good : 0;
-    // Early hits can only lower this bound. Keep confirmed losses through
-    // gaps and let later Bad effects explain part of the same deficit.
-    const losses = Math.max(this.chartPosition?.losses ?? 0, completed - hits);
-    this.chartPosition = { song, difficulty, totalNotes, losses };
+    const losses = completed - hits;
+    if (losses <= explained) return;
+    // Confirm only the bound both frames support. A larger bound must itself
+    // survive the next score reading before it can lower AP or FC.
+    if (pending && pending.song === song && pending.difficulty === difficulty && pending.totalNotes === totalNotes &&
+        pending.runStartedAt === runStartedAt && now > pending.now && now - pending.now <= 1000 &&
+        pending.losses <= losses && pending.losses > explained) {
+      this.chartPosition = { song, difficulty, totalNotes, losses: pending.losses };
+      this.playStatus = 'PLAYING';
+    }
+    if (losses > (this.chartPosition?.losses ?? 0)) {
+      this.pendingChartLoss = { song, difficulty, totalNotes, runStartedAt, now, losses };
+    }
   }
 
   _liveCounts() {
     const hits = this.liveJudges || this.scoreDecoder.display;
     const tracker = this.breakTracker;
     const losses = this.chartPosition?.losses ?? 0;
-    const tracked = tracker.available && (this.curScore > 0 || tracker.bad > 0 || tracker.miss > 0 || losses > 0);
+    const tracked = losses > 0 || (tracker.available && (this.curScore > 0 || tracker.bad > 0 || tracker.miss > 0));
     const noHits = tracked && this.curScore === 0;
     const remaining = this.lockedTotalNotes >= 50
       ? Math.max(0, this.lockedTotalNotes - (hits?.perfect || 0) - (hits?.good || 0)) : Infinity;
@@ -1594,6 +1617,8 @@ class PhigrosReader {
     const rawResultCombo = `${ocr.resultTopText || ''}\n${ocr.resultPgmText || ''}`;
     const isSongSelect = Boolean(ocr.isSongSelect) || /\bEZ\b[\s\S]{0,25}\bHD\b[\s\S]{0,25}\bIN\b/i.test(rawResultCombo);
     if (isSongSelect) {
+      this.pendingChartLoss = null;
+      this.chartSync?.resetRun();
       this.runStartedAt = 0;
       this.playEntryStreak = 0;
       this.noScoreStreak++;
@@ -1685,6 +1710,8 @@ class PhigrosReader {
 
     // ==================== 1. SETTLEMENT SCREEN ====================
     if (settlement) {
+      this.pendingChartLoss = null;
+      this.chartSync?.onPause(now);
       this.phase = 'result';
       this.status.phase = 'result';
       this.playEntryStreak = 0;
@@ -1855,6 +1882,7 @@ class PhigrosReader {
         this.pendingCombo = null;
         this.lowScoreStreak = 0;
         this.runStartedAt = now;
+        this.chartSync?.resetRun({ preserveChart: isRetry, runStartedAt: now });
         this.onRun?.();
         this.timelineAnchorAt = now;
         this.lastScoreChangeAt = now;
@@ -1932,9 +1960,10 @@ class PhigrosReader {
       if (this._recomputeLiveJudges(syncedCombo, now)) isMetaChange = true;
       if (isRetry ? score > 0 : !lowScore) {
         this._observeBreaks(ocr, now, combo, brokeCombo, true, color);
-        if (this.getChartPosition) this._observeChart(now);
+        if (this.getChartPosition && this.curScore === score) this._observeChart(now, bar, syncedCombo);
+        else this.pendingChartLoss = null;
         this._observeLine(color);
-      }
+      } else this.pendingChartLoss = null;
 
       if (this.status.lastRaw) {
         this.status.lastRaw.score = this.curScore;
@@ -1948,6 +1977,7 @@ class PhigrosReader {
 
       this._emitCurrentPlaying(incSongNow, isMetaChange);
     } else {
+      this.pendingChartLoss = null;
       this.noScoreStreak++;
       if (this.phase === 'playing') {
         const { bad, miss } = this.breakTracker;
@@ -1962,6 +1992,7 @@ class PhigrosReader {
       if (this.phase === 'playing' && !ocr.hasProgressBar && this.lastValidScoreAt > 0 && (now - this.lastValidScoreAt) >= 4500) {
         this.phase = 'idle';
         this.status.phase = 'idle';
+        this.chartSync?.onPause(now);
         this.onIdle?.('paused');
       }
     }

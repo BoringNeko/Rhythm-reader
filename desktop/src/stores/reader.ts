@@ -15,6 +15,9 @@ import type {
   CaptureSourceConfig,
   CatalogSong,
   CatalogSyncResult,
+  ChartDifficulty,
+  ChartImportResult,
+  ChartStatusResponse,
   ClearCoverCacheResult,
   CoverCacheStats,
   EnvironmentReport,
@@ -46,7 +49,7 @@ const DEFAULT_CONFIG: AppConfig = {
   obsUrl: 'ws://127.0.0.1:4455',
   fallbackObsSource: '',
   obsPasswordConfigured: false,
-  pluginSettings: { phigros: { fixedTotalNotes: 0 } },
+  pluginSettings: { phigros: { fixedTotalNotes: 0, chartTimelineEnabled: true } },
 };
 
 const EMPTY_METRICS: ServiceMetrics = {
@@ -91,8 +94,11 @@ function createDemoPayload(mode: string): { manifest: PluginManifest; snapshot: 
     inputs: ['wgc', 'obs', 'replay'],
     judgements,
     statuses,
-    capabilities: { score: true, combo: true, maxCombo: true, progress: true, settlement: true, catalog: true },
-    settings: { fixedTotalNotes: { type: 'integer', min: 0, default: 0 } },
+    capabilities: { score: true, combo: true, maxCombo: true, progress: true, settlement: true, catalog: true, charts: true },
+    settings: {
+      fixedTotalNotes: { type: 'integer', min: 0, default: 0 },
+      chartTimelineEnabled: { type: 'boolean', default: true },
+    },
     roi: baseRoi,
   });
 
@@ -349,6 +355,11 @@ export const useReaderStore = defineStore('reader', () => {
   const catalogQuery = ref('');
   const catalogDifficulty = ref('');
 
+  const chartsStatus = ref<ChartStatusResponse | null>(null);
+  const chartsLoading = ref(false);
+  const chartsBusy = ref(false);
+  const chartsError = ref<string | null>(null);
+
   const logs = ref<LogsResponse | null>(null);
   const logsLoading = ref(false);
   const environment = ref<EnvironmentReport | null>(null);
@@ -367,6 +378,7 @@ export const useReaderStore = defineStore('reader', () => {
   let eventsWs: WebSocket | null = null;
   let wsReconnectTimer: number | null = null;
   let metricsTimer: number | null = null;
+  let chartsPollTimer: number | null = null;
   let unlistenDesktop: (() => void) | null = null;
 
   const activeManifest = computed<PluginManifest | null>(() => {
@@ -806,6 +818,171 @@ export const useReaderStore = defineStore('reader', () => {
     }
   }
 
+  function createDemoChartsStatus(): ChartStatusResponse {
+    return {
+      game: 'phigros',
+      source: {
+        repo: '7aGiven/Phigros_Resource',
+        branch: 'chart',
+        commit: 'ab2c7af3172ba7f010ae19ad0bc7398a00adbd3f',
+        gameVersion: '4.2.0',
+        manifestReady: true,
+        manifestFetchedAt: Date.now(),
+        manifestError: null,
+      },
+      difficulties: [
+        { difficulty: 'EZ', total: 339, downloaded: 0, pending: 339, estimatedBytes: 420 * 1024 * 1024 },
+        { difficulty: 'HD', total: 338, downloaded: 0, pending: 338, estimatedBytes: 680 * 1024 * 1024 },
+        { difficulty: 'IN', total: 338, downloaded: 338, pending: 0, estimatedBytes: 0 },
+        { difficulty: 'AT', total: 59, downloaded: 0, pending: 59, estimatedBytes: 185 * 1024 * 1024 },
+        { difficulty: 'SP', total: 1, downloaded: 0, pending: 1, estimatedBytes: 3 * 1024 * 1024 },
+      ],
+      cache: { count: 338, bytes: 4280000 },
+      task: {
+        state: 'idle',
+        difficulties: [],
+        total: 0,
+        completed: 0,
+        downloaded: 0,
+        skipped: 0,
+        failed: 0,
+        bytesDownloaded: 0,
+        estimatedBytes: 0,
+        currentItem: null,
+        error: null,
+        failedItems: [],
+      },
+    };
+  }
+
+  function stopChartsPolling() {
+    if (chartsPollTimer) {
+      window.clearInterval(chartsPollTimer);
+      chartsPollTimer = null;
+    }
+  }
+
+  function syncChartsPolling(statusResp: ChartStatusResponse | null) {
+    if (statusResp?.task.state === 'running' && !demoMode.value) {
+      if (!chartsPollTimer) {
+        chartsPollTimer = window.setInterval(() => {
+          void loadChartsStatus(false, true);
+        }, 600);
+      }
+    } else {
+      stopChartsPolling();
+    }
+  }
+
+  async function loadChartsStatus(refresh = false, silent = false) {
+    if (demoMode.value) {
+      if (!chartsStatus.value || refresh) {
+        chartsStatus.value = createDemoChartsStatus();
+      }
+      chartsError.value = null;
+      return;
+    }
+    if (!silent) chartsLoading.value = true;
+    chartsError.value = null;
+    try {
+      const next = await client.getChartsStatus(activeGameId.value, refresh);
+      chartsStatus.value = next;
+      syncChartsPolling(next);
+    } catch (err) {
+      chartsError.value = err instanceof Error ? err.message : '无法获取谱面清单';
+      stopChartsPolling();
+    } finally {
+      if (!silent) chartsLoading.value = false;
+    }
+  }
+
+  async function startChartsDownload(difficulties: ChartDifficulty[]) {
+    if (!difficulties.length) return;
+    if (demoMode.value) {
+      const base = chartsStatus.value ?? createDemoChartsStatus();
+      const targetRows = base.difficulties.filter(d => difficulties.includes(d.difficulty));
+      const total = targetRows.reduce((s, d) => s + d.total, 0);
+      const skipped = targetRows.reduce((s, d) => s + d.downloaded, 0);
+      const downloaded = total - skipped;
+      chartsStatus.value = {
+        ...base,
+        difficulties: base.difficulties.map(d =>
+          difficulties.includes(d.difficulty)
+            ? { ...d, downloaded: d.total, pending: 0, estimatedBytes: 0 }
+            : d,
+        ),
+        cache: { count: base.cache.count + downloaded, bytes: base.cache.bytes + downloaded * 12000 },
+        task: {
+          state: 'completed',
+          difficulties: [...difficulties],
+          total,
+          completed: total,
+          downloaded,
+          skipped,
+          failed: 0,
+          bytesDownloaded: downloaded * 12000,
+          estimatedBytes: 0,
+          currentItem: null,
+          error: null,
+          failedItems: [],
+        },
+      };
+      return;
+    }
+    chartsBusy.value = true;
+    chartsError.value = null;
+    try {
+      const next = await client.startChartsDownload(difficulties, activeGameId.value);
+      chartsStatus.value = next;
+      syncChartsPolling(next);
+    } catch (err) {
+      chartsError.value = err instanceof Error ? err.message : '无法启动谱面下载';
+    } finally {
+      chartsBusy.value = false;
+    }
+  }
+
+  async function cancelChartsDownload() {
+    if (demoMode.value) return;
+    chartsBusy.value = true;
+    chartsError.value = null;
+    try {
+      const next = await client.cancelChartsDownload(activeGameId.value);
+      chartsStatus.value = next;
+      syncChartsPolling(next);
+    } catch (err) {
+      chartsError.value = err instanceof Error ? err.message : '取消下载失败';
+    } finally {
+      chartsBusy.value = false;
+    }
+  }
+
+  async function importLocalCharts(sourcePath: string): Promise<ChartImportResult> {
+    const trimmed = sourcePath.trim();
+    if (!trimmed) {
+      return { ok: false, imported: 0, skipped: 0, failed: 0, error: '请输入谱面文件或目录路径' };
+    }
+    if (demoMode.value) {
+      return { ok: true, imported: 1, skipped: 0, failed: 0 };
+    }
+    chartsBusy.value = true;
+    try {
+      const res = await client.importCharts(trimmed, activeGameId.value);
+      await loadChartsStatus(false, true);
+      return res;
+    } catch (err) {
+      return {
+        ok: false,
+        imported: 0,
+        skipped: 0,
+        failed: 0,
+        error: err instanceof Error ? err.message : '谱面导入失败',
+      };
+    } finally {
+      chartsBusy.value = false;
+    }
+  }
+
   async function loadLogs() {
     if (demoMode.value) {
       logs.value = {
@@ -1039,6 +1216,7 @@ export const useReaderStore = defineStore('reader', () => {
   function dispose() {
     if (metricsTimer) window.clearInterval(metricsTimer);
     if (wsReconnectTimer) window.clearTimeout(wsReconnectTimer);
+    stopChartsPolling();
     eventsWs?.close();
     unlistenDesktop?.();
   }
@@ -1073,6 +1251,10 @@ export const useReaderStore = defineStore('reader', () => {
     catalogSyncResult,
     catalogQuery,
     catalogDifficulty,
+    chartsStatus,
+    chartsLoading,
+    chartsBusy,
+    chartsError,
     logs,
     logsLoading,
     environment,
@@ -1105,6 +1287,10 @@ export const useReaderStore = defineStore('reader', () => {
     updateConfig,
     loadCatalog,
     syncCatalog,
+    loadChartsStatus,
+    startChartsDownload,
+    cancelChartsDownload,
+    importLocalCharts,
     loadLogs,
     loadEnvironment,
     loadCoverCacheStats,

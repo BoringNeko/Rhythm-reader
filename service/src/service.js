@@ -53,6 +53,28 @@ class Service extends EventEmitter {
     return this.plugins.get(id);
   }
 
+  charts(game) {
+    const charts = this.game(game).charts;
+    check(charts, '该游戏不支持谱面下载');
+    return charts;
+  }
+
+  chartsStatus(game, opts) {
+    return this.charts(game).getStatus(opts);
+  }
+
+  chartsDownload(game, opts) {
+    return this.charts(game).startDownload(opts);
+  }
+
+  chartsCancel(game) {
+    return this.charts(game).cancelDownload();
+  }
+
+  chartsImport(game, opts) {
+    return this.charts(game).importLocal(opts.sourcePath, opts);
+  }
+
   resetPreview() {
     this.pendingPreview?.resolve(null);
     this.previewFrame = null;
@@ -157,6 +179,9 @@ class Service extends EventEmitter {
           this.updatePreview();
         }
         if (input.targetFps !== undefined) this.reader?.setTargetFps(settings.targetFps);
+        if (input.pluginSettings?.phigros?.chartTimelineEnabled !== undefined) {
+          this.reader?.setChartTimelineEnabled?.(settings.pluginSettings.phigros.chartTimelineEnabled);
+        }
         this.logger.log('info', '配置已保存');
         return settings;
       }
@@ -189,8 +214,11 @@ class Service extends EventEmitter {
     check(Number.isInteger(targetFps) && targetFps >= 2 && targetFps <= 60, '帧率范围为 2 到 60');
     const fixedTotalNotes = input.fixedTotalNotes ?? (same ? this.reader.fixedTotalNotes : settings.pluginSettings.phigros.fixedTotalNotes);
     check(Number.isSafeInteger(fixedTotalNotes) && fixedTotalNotes >= 0, '物量无效');
+    const chartTimelineEnabled = input.chartTimelineEnabled ?? settings.pluginSettings.phigros.chartTimelineEnabled;
+    check(typeof chartTimelineEnabled === 'boolean', '谱面时间轴开关应为布尔值');
     const fps = Math.min(targetFps, limit);
     if (same && fixedTotalNotes === this.reader.fixedTotalNotes) {
+      this.reader.setChartTimelineEnabled?.(chartTimelineEnabled);
       if (fps !== this.reader.config.targetFps) {
         if (!plugin.defaultSource) this.config.save({ targetFps: fps });
         this.reader.setTargetFps(fps);
@@ -206,7 +234,7 @@ class Service extends EventEmitter {
     this.plugin = plugin;
     this.source = source;
     this.times = [];
-    const reader = plugin.session({ fixedTotalNotes,
+    const reader = plugin.session({ fixedTotalNotes, chartTimelineEnabled,
       preview: jpeg => {
         if (this.reader === reader) this.preview(jpeg);
       },

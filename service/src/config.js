@@ -12,7 +12,7 @@ const defaults = {
   showRoi: false, rememberSource: true, source: null, autoReconnect: true, autoFallback: true,
   minimizeToTray: true, startMinimized: false, autoStartRecognition: false,
   obsUrl: 'ws://127.0.0.1:4455', fallbackObsSource: '',
-  pluginSettings: { phigros: { fixedTotalNotes: 0 } }
+  pluginSettings: { phigros: { fixedTotalNotes: 0, chartTimelineEnabled: true } }
 };
 
 function normalizeSource(source) {
@@ -56,9 +56,13 @@ function valid(key, value) {
       return ['ws:', 'wss:'].includes(url.protocol) && !url.username && !url.password && !url.hash;
     }
     case 'pluginSettings': {
-      const notes = value?.phigros?.fixedTotalNotes;
-      return Number.isSafeInteger(notes) && notes >= 0 && Object.keys(value).length === 1 &&
-        Object.keys(value.phigros).length === 1;
+      const plugin = value?.phigros;
+      if (!plugin || Object.keys(value).length !== 1) return false;
+      const keys = Object.keys(plugin);
+      return keys.length > 0 && keys.every(field => {
+        if (field === 'fixedTotalNotes') return Number.isSafeInteger(plugin[field]) && plugin[field] >= 0;
+        return field === 'chartTimelineEnabled' && typeof plugin[field] === 'boolean';
+      });
     }
     default: return Object.hasOwn(defaults, key) && typeof defaults[key] === 'boolean' && typeof value === 'boolean';
   }
@@ -179,8 +183,7 @@ function openConfig(dataDir, mode = defaultMode()) {
     const result = {};
     for (const [key, fallback] of Object.entries(defaults)) {
       if (key === 'pluginSettings') {
-        const notes = config.pluginSettings?.phigros?.fixedTotalNotes;
-        result.pluginSettings = { phigros: { fixedTotalNotes: Number.isSafeInteger(notes) && notes >= 0 ? notes : 0 } };
+        result.pluginSettings = { phigros: { ...fallback.phigros, ...config.pluginSettings?.phigros } };
       } else if (key === 'source') {
         result.source = config.source ? { ...config.source } : null;
       } else result[key] = valid(key, config[key]) ? config[key] : fallback;

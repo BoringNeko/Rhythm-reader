@@ -18,7 +18,8 @@ const production = {
   'service/src': ['config.js', 'diagnostics.js', 'index.js', 'logger.js', 'migration.js', 'ownership.js',
     'plugin-manager.js', 'server.js', 'service.js', 'snapshot.js', 'ws.js'],
   scripts: ['portable.js', 'stop-service.js'],
-  'plugins/phigros': ['break-tracker.js', 'catalog.js', 'index.js', 'manifest.json', 'note-tracker.js',
+  'plugins/phigros': ['break-tracker.js', 'catalog.js', 'chart-parser.js', 'chart-store.js', 'chart-timeline.js',
+    'index.js', 'manifest.json', 'note-tracker.js',
     'obs-ws.js', 'ocr-worker.ps1', 'reader.js', 'score-decoder.js', 'songs.json', 'window-worker.js'],
   '': ['LICENSE', 'THIRD_PARTY_NOTICES.txt']
 };

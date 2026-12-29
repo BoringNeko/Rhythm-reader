@@ -4,6 +4,38 @@ const fs = require('node:fs/promises');
 const { randomUUID } = require('node:crypto');
 const { PhigrosReader } = require('./reader');
 const { PhigrosCatalog } = require('./catalog');
+const { createChartStore } = require('./chart-store');
+const { ChartTimelineSync } = require('./chart-timeline');
+
+// Shared by live capture and read-only replay. Cache misses are also scoped
+// to the current song lock so a missing file never causes per-frame I/O.
+function attachChartTimeline(reader, chartStore, enabled = true) {
+  const sync = new ChartTimelineSync();
+  let lookup;
+  function position(frame) {
+    const { song, songId, title, difficulty, totalNotes, runStartedAt, gameVersion } = frame;
+    if (lookup?.song !== song || lookup.difficulty !== difficulty || lookup.totalNotes !== totalNotes ||
+        lookup.gameVersion !== gameVersion || (lookup.runStartedAt !== runStartedAt && !sync.timeline)) {
+      lookup = { song, difficulty, totalNotes, runStartedAt, gameVersion };
+      sync.resetRun({ runStartedAt });
+      const chart = chartStore.matchTimeline({ songId, title, difficulty, totalNotes, gameVersion });
+      if (chart) sync.loadChart({ ...chart, song });
+    }
+    sync.observe(frame);
+    return sync.getPosition(frame);
+  }
+  reader.setChartTimelineEnabled = value => {
+    if (reader.chartTimelineEnabled === value) return;
+    reader.chartTimelineEnabled = value;
+    lookup = null;
+    sync.resetRun();
+    reader.pendingChartLoss = null;
+    if (!value && !reader.settlementLocked) reader.chartPosition = null;
+    reader.chartSync = value ? sync : null;
+    reader.getChartPosition = value ? position : undefined;
+  };
+  reader.setChartTimelineEnabled(enabled);
+}
 
 function judgement(reader, update, id) {
   const value = update[id] ?? null;
@@ -18,6 +50,9 @@ function judgement(reader, update, id) {
 function createPlugin({ dataDir, manifest }) {
   const runtimeDir = path.join(dataDir, 'runtime');
   const catalog = new PhigrosCatalog({ dataDir, runtimeDir });
+  const chartStore = createChartStore({ dataDir, catalog });
+  const { getStatus, startDownload, cancelDownload, importLocal } = chartStore;
+  const charts = { getStatus, startDownload, cancelDownload, importLocal };
   const listings = new Set();
   async function sources(type, obs = {}) {
     const reader = new PhigrosReader({ runtimeDir });
@@ -66,7 +101,7 @@ function createPlugin({ dataDir, manifest }) {
     });
   }
 
-  function session({ publish, connection, idle, timing, fixedTotalNotes, preview, resetPreview }) {
+  function session({ publish, connection, idle, timing, fixedTotalNotes, chartTimelineEnabled, preview, resetPreview }) {
     let runId;
     let locked = false;
     const reader = new PhigrosReader({ runtimeDir, catalog, fixedTotalNotes, onStateUpdate(update) {
@@ -91,6 +126,7 @@ function createPlugin({ dataDir, manifest }) {
         extra: { settlementLocked: locked, judgesConfidence: update.judgesConfidence ?? 0 }
       });
     } });
+    attachChartTimeline(reader, chartStore, chartTimelineEnabled !== false);
     reader.onRun = () => {
       runId = randomUUID();
       locked = false;
@@ -102,10 +138,13 @@ function createPlugin({ dataDir, manifest }) {
     reader.onConnection = connection;
     return reader;
   }
-  return { manifest, sources, search, cover, sync, session, summary: () => catalog.getSummary(),
+  return { manifest, sources, search, cover, sync, charts, session, summary: () => catalog.getSummary(),
     clearCovers: () => catalog.clearCoverCache(),
-    reloadCatalog: () => catalog._loadLocal(), close() {
-    for (const reader of listings) reader.stop();
-  } };
+    reloadCatalog: () => catalog._loadLocal(),
+    close() {
+      chartStore.close();
+      for (const reader of listings) reader.stop();
+    }
+  };
 }
-module.exports = { createPlugin };
+module.exports = { createPlugin, attachChartTimeline };

@@ -60,13 +60,18 @@
     "maxCombo": true,
     "progress": true,
     "settlement": true,
-    "catalog": true
+    "catalog": true,
+    "charts": true
   },
   "settings": {
     "fixedTotalNotes": {
       "type": "integer",
       "min": 0,
       "default": 0
+    },
+    "chartTimelineEnabled": {
+      "type": "boolean",
+      "default": true
     }
   }
 }

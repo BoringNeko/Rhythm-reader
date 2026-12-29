@@ -4,6 +4,9 @@ import type {
   CatalogSong,
   CatalogSummary,
   CatalogSyncResult,
+  ChartDifficulty,
+  ChartImportResult,
+  ChartStatusResponse,
   ClearCoverCacheResult,
   EnvironmentReport,
   LegacyImportResult,
@@ -205,6 +208,35 @@ export class ServiceClient {
     return this.request<{ enabled: boolean; fps: number }>('/api/v1/preview', {
       method: 'POST',
       body: JSON.stringify(fps ? { enabled, fps } : { enabled }),
+    });
+  }
+
+  getChartsStatus(game = 'phigros', refresh = false): Promise<ChartStatusResponse> {
+    const params = new URLSearchParams();
+    if (game) params.set('game', game);
+    if (refresh) params.set('refresh', '1');
+    const query = params.toString();
+    return this.request<ChartStatusResponse>(`/api/v1/charts/status${query ? `?${query}` : ''}`);
+  }
+
+  startChartsDownload(difficulties: ChartDifficulty[], game = 'phigros'): Promise<ChartStatusResponse> {
+    return this.request<ChartStatusResponse>('/api/v1/charts/download', {
+      method: 'POST',
+      body: JSON.stringify({ game, difficulties }),
+    });
+  }
+
+  cancelChartsDownload(game = 'phigros'): Promise<ChartStatusResponse> {
+    return this.request<ChartStatusResponse>('/api/v1/charts/cancel', {
+      method: 'POST',
+      body: JSON.stringify({ game }),
+    });
+  }
+
+  importCharts(sourcePath: string, game = 'phigros'): Promise<ChartImportResult> {
+    return this.request<ChartImportResult>('/api/v1/charts/import', {
+      method: 'POST',
+      body: JSON.stringify({ game, sourcePath }),
     });
   }
 }

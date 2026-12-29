@@ -10,6 +10,7 @@
     "test": "node --test \"plugins/**/*.test.js\" \"service/**/*.test.js\" \"scripts/**/*.test.js\"",
     "benchmark": "node scripts/benchmark.js",
     "replay": "node plugins/phigros/replay.js",
+    "replay:regression": "node plugins/phigros/replay-regression.js",
     "desktop:dev": "npm --prefix desktop run dev",
     "desktop:typecheck": "npm --prefix desktop run typecheck",
     "desktop:build": "npm --prefix desktop run build"
