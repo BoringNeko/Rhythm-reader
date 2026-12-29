@@ -6,7 +6,8 @@ mod win_icon;
 use launch::{parse_launch_args_from, ServiceLaunch};
 use serde::{Deserialize, Serialize};
 use service_http::{probe_service, ProbeResult};
-use std::process::Child;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
@@ -192,6 +193,42 @@ fn set_minimize_to_tray(state: State<'_, AppState>, enabled: bool) {
     managed.minimize_to_tray = enabled;
 }
 
+fn resolve_allowed_directory(data_dir: &Path, target: &str) -> Result<PathBuf, String> {
+    match target {
+        "data" => Ok(data_dir.to_path_buf()),
+        "logs" => Ok(data_dir.join("logs")),
+        _ => Err("仅允许打开数据目录或日志目录".into()),
+    }
+}
+
+#[tauri::command]
+fn open_app_directory(state: State<'_, AppState>, target: String) -> Result<(), String> {
+    let data_dir = {
+        let managed = state.service.lock().unwrap();
+        managed.launch.data_dir.clone()
+    };
+    let dir = resolve_allowed_directory(&data_dir, &target)?;
+    std::fs::create_dir_all(&dir).map_err(|error| format!("无法准备目标目录：{error}"))?;
+    #[cfg(windows)]
+    {
+        let system_root = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+        let explorer = system_root.join("explorer.exe");
+        Command::new(explorer)
+            .arg(&dir)
+            .spawn()
+            .map_err(|error| format!("无法打开资源管理器：{error}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        Err("当前平台不支持打开目录".into())
+    }
+}
+
 #[tauri::command]
 fn update_tray_state(app: AppHandle, state: State<'_, AppState>, payload: TrayStatePayload) {
     let _ = payload.running;
@@ -261,7 +298,8 @@ pub fn run() {
             get_service_info,
             ensure_service,
             set_minimize_to_tray,
-            update_tray_state
+            update_tray_state,
+            open_app_directory
         ])
         .setup(move |app| {
             {
@@ -397,4 +435,22 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running Rhythm Reader desktop application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_directory_whitelist_only_accepts_data_and_logs() {
+        let base = Path::new(r"C:\Apps\Rhythm Reader\data");
+        assert_eq!(resolve_allowed_directory(base, "data").unwrap(), base);
+        assert_eq!(
+            resolve_allowed_directory(base, "logs").unwrap(),
+            base.join("logs")
+        );
+        for invalid in ["", "..", "../data", r"C:\Windows", "covers"] {
+            assert!(resolve_allowed_directory(base, invalid).is_err());
+        }
+    }
 }

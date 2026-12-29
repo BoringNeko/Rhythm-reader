@@ -103,6 +103,7 @@ function createPlugin({ dataDir, manifest }) {
     return reader;
   }
   return { manifest, sources, search, cover, sync, session, summary: () => catalog.getSummary(),
+    clearCovers: () => catalog.clearCoverCache(),
     reloadCatalog: () => catalog._loadLocal(), close() {
     for (const reader of listings) reader.stop();
   } };

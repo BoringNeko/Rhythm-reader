@@ -506,6 +506,60 @@ class PhigrosCatalog {
     if (changed) this._saveCatalog();
   }
 
+  getCoverCacheStats() {
+    let count = 0;
+    let bytes = 0;
+    try {
+      const files = fs.existsSync(this.coversDir) ? fs.readdirSync(this.coversDir) : [];
+      for (const name of files) {
+        try {
+          const stat = fs.lstatSync(path.join(this.coversDir, name));
+          if (stat.isFile()) {
+            count += 1;
+            bytes += stat.size;
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+    return { count, bytes };
+  }
+
+  clearCoverCache() {
+    let clearedCount = 0;
+    let freedBytes = 0;
+    try {
+      const files = fs.existsSync(this.coversDir) ? fs.readdirSync(this.coversDir) : [];
+      for (const name of files) {
+        const full = path.join(this.coversDir, name);
+        try {
+          const stat = fs.lstatSync(full);
+          if (!stat.isFile()) continue;
+          fs.unlinkSync(full);
+          clearedCount += 1;
+          freedBytes += stat.size;
+        } catch (_) {}
+      }
+    } catch (_) {}
+
+    let changed = false;
+    for (const e of this.entries) {
+      if (e.coverFile || e.coverSource || e.enriched) {
+        e.coverFile = '';
+        e.coverSource = '';
+        e.enriched = false;
+        changed = true;
+      }
+    }
+    if (changed) this._saveCatalog();
+    const remaining = this.getCoverCacheStats();
+    return {
+      clearedCount,
+      freedBytes,
+      remainingCount: remaining.count,
+      remainingBytes: remaining.bytes
+    };
+  }
+
   getSummary() {
     let withNotes = 0, withDuration = 0, withCovers = 0, withHashes = 0;
     for (const e of this.entries) {
@@ -520,6 +574,7 @@ class PhigrosCatalog {
       withDuration,
       withCovers,
       withHashes,
+      coverCache: this.getCoverCacheStats(),
       syncing: this.syncing,
       lastSyncAt: this.lastSyncAt
     };

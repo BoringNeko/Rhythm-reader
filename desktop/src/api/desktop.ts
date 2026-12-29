@@ -51,6 +51,11 @@ export async function restartOwnedService(port?: number): Promise<DesktopService
   return await invoke<DesktopServiceInfo>('ensure_service', { port: port ?? null });
 }
 
+export async function openAppDirectory(target: 'data' | 'logs'): Promise<void> {
+  if (!isTauriRuntime()) throw new Error('仅桌面端支持打开本地目录');
+  await invoke('open_app_directory', { target });
+}
+
 export async function listenDesktopEvents(handlers: {
   onVisibilityChange?: (visible: boolean) => void;
   onTrayAction?: (action: string) => void;

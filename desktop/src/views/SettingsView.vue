@@ -40,9 +40,6 @@ function setTheme(theme: ThemePreference) {
 
 function setTargetFps(fps: number) {
   void store.updateConfig({ targetFps: fps });
-  if (store.isRunning) {
-    void store.startRecognition({ targetFps: fps });
-  }
 }
 
 function setPreviewFps(fps: 15 | 30) {
@@ -88,6 +85,13 @@ function envStatusLabel(status: string): string {
   return '跳过';
 }
 
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
 function formatTime(entry: { timestamp?: number; ts?: number }): string {
   const raw = entry.timestamp ?? entry.ts;
   if (!raw || !Number.isFinite(raw)) return '—';
@@ -98,6 +102,7 @@ function formatTime(entry: { timestamp?: number; ts?: number }): string {
 onMounted(() => {
   void store.loadLogs();
   void store.loadEnvironment();
+  void store.loadCoverCacheStats();
 });
 </script>
 
@@ -303,10 +308,21 @@ onMounted(() => {
     <section class="settings-section" aria-label="本机接口与诊断">
       <div class="section-header-row">
         <h2 class="md-title-medium section-heading">本机接口与诊断</h2>
-        <button type="button" class="text-btn md-label-large" :disabled="store.logsLoading" @click="store.loadLogs()">
-          <MdIcon name="refresh" :size="18" />
-          <span>刷新日志</span>
-        </button>
+        <div class="header-actions">
+          <button
+            v-if="store.isDesktopRuntime"
+            type="button"
+            class="text-btn md-label-large"
+            @click="store.openDirectory('logs')"
+          >
+            <MdIcon name="folder_open" :size="18" />
+            <span>打开日志目录</span>
+          </button>
+          <button type="button" class="text-btn md-label-large" :disabled="store.logsLoading" @click="store.loadLogs()">
+            <MdIcon name="refresh" :size="18" />
+            <span>刷新日志</span>
+          </button>
+        </div>
       </div>
 
       <div class="field-item">
@@ -325,22 +341,26 @@ onMounted(() => {
         </div>
       </div>
 
-      <div class="diag-grid md-label-medium">
+      <div class="diag-grid">
         <div class="diag-item">
-          <span class="muted">连接状态</span>
-          <span>{{ store.serviceReachable ? '已连接' : '未连接' }}</span>
+          <span class="md-label-small muted">应用版本</span>
+          <span class="md-body-medium mono-nums">{{ store.status?.version ? `v${store.status.version}` : '—' }}</span>
         </div>
         <div class="diag-item">
-          <span class="muted">服务 PID</span>
-          <span class="mono-nums">{{ store.status?.pid ?? '—' }}</span>
+          <span class="md-label-small muted">连接状态</span>
+          <span class="md-body-medium">{{ store.serviceReachable ? '已连接' : '未连接' }}</span>
         </div>
         <div class="diag-item">
-          <span class="muted">协议版本</span>
-          <span class="mono-nums">{{ store.status ? `v${store.status.protocolVersion}` : '—' }}</span>
+          <span class="md-label-small muted">服务 PID</span>
+          <span class="md-body-medium mono-nums">{{ store.status?.pid ?? '—' }}</span>
         </div>
         <div class="diag-item">
-          <span class="muted">进程归属</span>
-          <span>
+          <span class="md-label-small muted">协议版本</span>
+          <span class="md-body-medium mono-nums">{{ store.status ? `v${store.status.protocolVersion}` : '—' }}</span>
+        </div>
+        <div class="diag-item">
+          <span class="md-label-small muted">进程归属</span>
+          <span class="md-body-medium">
             {{
               store.desktopInfo
                 ? store.desktopInfo.ownedService
@@ -371,15 +391,30 @@ onMounted(() => {
     <section class="settings-section" aria-label="运行环境与旧版迁移">
       <div class="section-header-row">
         <h2 class="md-title-medium section-heading">运行环境检查</h2>
-        <button
-          type="button"
-          class="text-btn md-label-large"
-          :disabled="store.environmentLoading"
-          @click="store.loadEnvironment(Boolean(store.config.fallbackObsSource || store.selectedSource?.type === 'obs'))"
-        >
-          <MdIcon name="refresh" :size="18" />
-          <span>重新检测</span>
-        </button>
+        <div class="header-actions">
+          <button
+            v-if="store.isDesktopRuntime"
+            type="button"
+            class="text-btn md-label-large"
+            @click="store.openDirectory('data')"
+          >
+            <MdIcon name="folder_open" :size="18" />
+            <span>打开数据目录</span>
+          </button>
+          <button
+            type="button"
+            class="text-btn md-label-large"
+            :disabled="store.environmentLoading"
+            @click="store.loadEnvironment(Boolean(store.config.fallbackObsSource || store.selectedSource?.type === 'obs'))"
+          >
+            <MdIcon name="refresh" :size="18" />
+            <span>重新检测</span>
+          </button>
+        </div>
+      </div>
+
+      <div v-if="store.directoryError" class="import-feedback is-error md-label-medium" role="alert">
+        {{ store.directoryError }}
       </div>
 
       <div v-if="store.environment" class="env-list" role="list">
@@ -398,6 +433,40 @@ onMounted(() => {
             <span v-if="item.recovery">{{ item.recovery }}</span>
           </div>
         </div>
+      </div>
+
+      <div class="setting-row cache-row">
+        <div class="cache-meta">
+          <span class="md-body-medium">曲绘缓存</span>
+          <span class="md-label-medium muted mono-nums">
+            {{
+              store.coverCache
+                ? `${store.coverCache.count} 张 · ${formatBytes(store.coverCache.bytes)}`
+                : '—'
+            }}
+          </span>
+        </div>
+        <button
+          type="button"
+          class="outlined-btn md-label-large"
+          :disabled="store.coverCacheBusy || !store.coverCache || store.coverCache.count === 0"
+          @click="store.clearCoverCache()"
+        >
+          {{ store.coverCacheBusy ? '清理中...' : '清理缓存' }}
+        </button>
+      </div>
+      <div
+        v-if="store.coverCacheResult"
+        class="import-feedback md-label-medium"
+        :class="store.coverCacheResult.ok ? 'is-ok' : 'is-error'"
+        role="status"
+      >
+        <template v-if="store.coverCacheResult.ok">
+          已清理 {{ store.coverCacheResult.clearedCount }} 张曲绘缓存，释放 {{ formatBytes(store.coverCacheResult.freedBytes) }}
+        </template>
+        <template v-else>
+          {{ store.coverCacheResult.error || '曲绘缓存清理失败' }}
+        </template>
       </div>
 
       <div class="field-item legacy-import-box">
@@ -474,6 +543,26 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.header-actions {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.cache-row {
+  padding-top: 2px;
+}
+
+.cache-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 
 .setting-row {
@@ -582,9 +671,25 @@ onMounted(() => {
 
 .outlined-btn:hover:not(:disabled) {
   background: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
 }
 
-.outlined-btn:disabled {
+.outlined-btn:focus-visible,
+.text-btn:focus-visible,
+.text-danger-btn:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+}
+
+.seg-item:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: -3px;
+  box-shadow: inset 0 0 0 2px var(--md-sys-color-primary);
+}
+
+.outlined-btn:disabled,
+.text-btn:disabled,
+.text-danger-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }
@@ -606,23 +711,33 @@ onMounted(() => {
   color: var(--md-sys-color-primary);
 }
 
+.text-btn:hover:not(:disabled) {
+  background: var(--md-sys-color-surface-container-highest);
+}
+
 .text-danger-btn {
   color: var(--md-sys-color-error);
 }
 
+.text-danger-btn:hover:not(:disabled) {
+  background: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+}
+
 .diag-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 8px 16px;
-  padding: 10px 12px;
+  grid-template-columns: repeat(auto-fit, minmax(128px, 1fr));
+  gap: 10px 16px;
+  padding: 12px 14px;
   border-radius: var(--md-sys-shape-md);
   background: var(--md-sys-color-surface-container);
 }
 
 .diag-item {
   display: flex;
-  justify-content: space-between;
-  gap: 8px;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
 }
 
 .log-panel {

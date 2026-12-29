@@ -609,6 +609,39 @@ test('M2 catalog: array entries expose coverUrl, cached JPEG works and traversal
   await context.api('catalog/cover/m2-missing-cover', { expected: 404 });
 });
 
+test('M2 catalog cover cache: summary reports stats and clear-covers deletes files and resets catalog', { timeout: 10000 }, async t => {
+  const context = await fixture(t, seedCatalog);
+  const before = await context.api('catalog?summary=1');
+  assert.equal(before.withCovers, 1);
+  assert.deepEqual(before.coverCache, { count: 1, bytes: jpeg.length });
+
+  const cleared = await context.api('catalog/clear-covers', { method: 'POST', body: { game: 'phigros' } });
+  assert.deepEqual(cleared, {
+    ok: true,
+    clearedCount: 1,
+    freedBytes: jpeg.length,
+    remainingCount: 0,
+    remainingBytes: 0
+  });
+
+  const after = await context.api('catalog?summary=1');
+  assert.equal(after.withCovers, 0);
+  assert.deepEqual(after.coverCache, { count: 0, bytes: 0 });
+  const catalog = await context.api('catalog');
+  assert.equal(catalog.find(song => song.id === cachedSong.id).coverUrl, null);
+  await context.api('catalog/cover/' + cachedSong.id, { expected: 404 });
+
+  const persisted = JSON.parse(fs.readFileSync(path.join(context.dataDir, 'phigros-catalog.json'), 'utf8'));
+  const savedSong = persisted.songs.find(song => song.id === cachedSong.id);
+  assert.equal(savedSong.coverFile, '');
+  assert.equal(savedSong.coverSource, '');
+
+  const second = await context.api('catalog/clear-covers', { method: 'POST', body: { game: 'phigros' } });
+  assert.equal(second.ok, true);
+  assert.equal(second.clearedCount, 0);
+  assert.equal(second.freedBytes, 0);
+});
+
 for (const mode of ['offline', 'HTTP failure', 'invalid payload']) {
   test('M2 catalog sync: ' + mode + ' returns fallback diagnostics and preserves all cached entries', { timeout: 10000 }, async t => {
     const context = await fixture(t, seedCatalog);

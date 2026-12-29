@@ -18,6 +18,7 @@ const { createServer } = require('../service/src/server');
 const { locations, readRecord } = require('../service/src/ownership');
 
 const root = path.resolve(__dirname, '..');
+const appVersion = require('../package.json').version;
 const run = promisify(execFile);
 const powershell = path.join(process.env.SystemRoot || 'C:/Windows', 'System32/WindowsPowerShell/v1.0/powershell.exe');
 const windowsOnly = { skip: process.platform !== 'win32' || process.arch !== 'x64', timeout: 120000 };
@@ -594,7 +595,7 @@ test('M4 ZIP：发布清单无开发/用户数据，中文空格路径用包内 
   const files = extracted.filter(name => fs.statSync(path.join(packageDir, name)).isFile()).map(name => name.split(path.sep).join('/'));
   assert.deepEqual(files.sort(), names.filter(name => !name.endsWith('/')).sort());
   const manifest = JSON.parse(fs.readFileSync(path.join(packageDir, 'version-manifest.json'), 'utf8'));
-  assert.equal(manifest.appVersion, '1.0.1-dev');
+  assert.equal(manifest.appVersion, appVersion);
   assert.equal(manifest.platform, 'win32-x64');
   assert.equal(manifest.protocolVersion, 1);
   assert.deepEqual(manifest.plugins.map(plugin => plugin.id), ['phigros']);
@@ -646,7 +647,7 @@ test('M4 ZIP：发布清单无开发/用户数据，中文空格路径用包内 
   const status = await api(ready.url, 'status');
   assert.equal(status.service, 'rhythm-reader');
   assert.equal(status.pid, child.pid);
-  assert.equal(status.version, '1.0.1-dev');
+  assert.equal(status.version, appVersion);
   const diagnostics = await api(ready.url, 'environment');
   assertEnvironment(diagnostics, dataDir);
   const worker = diagnostics.checks.find(check => check.id === 'worker');
@@ -661,4 +662,24 @@ test('M4 ZIP：发布清单无开发/用户数据，中文空格路径用包内 
   assert.equal(fs.existsSync(recordFile), false);
   await assert.rejects(request(ready.url, '/api/v1/status'), error => error.code === 'ECONNREFUSED');
   await portReleased(ready.url);
+});
+
+test('M4 版本同步：package.json、desktop/package.json、Cargo.toml、tauri.conf.json 与锁文件一致', () => {
+  const semver = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+  assert.match(appVersion, semver);
+  const desktopPkg = JSON.parse(fs.readFileSync(path.join(root, 'desktop/package.json'), 'utf8'));
+  const desktopLock = JSON.parse(fs.readFileSync(path.join(root, 'desktop/package-lock.json'), 'utf8'));
+  const tauriConf = JSON.parse(fs.readFileSync(path.join(root, 'desktop/src-tauri/tauri.conf.json'), 'utf8'));
+  const cargoToml = fs.readFileSync(path.join(root, 'desktop/src-tauri/Cargo.toml'), 'utf8');
+  const cargoMatch = cargoToml.match(/^version\s*=\s*"([^"]+)"/m);
+  assert.ok(cargoMatch, 'Cargo.toml 应声明版本号');
+  const cargoLock = fs.readFileSync(path.join(root, 'desktop/src-tauri/Cargo.lock'), 'utf8');
+  const lockMatch = cargoLock.match(/\[\[package\]\]\r?\nname = "rhythm-reader-desktop"\r?\nversion = "([^"]+)"/);
+  assert.ok(lockMatch, 'Cargo.lock 应包含 rhythm-reader-desktop 版本');
+  assert.equal(desktopPkg.version, appVersion);
+  assert.equal(tauriConf.version, appVersion);
+  assert.equal(cargoMatch[1], appVersion);
+  assert.equal(desktopLock.version, appVersion);
+  assert.equal(desktopLock.packages?.['']?.version, appVersion);
+  assert.equal(lockMatch[1], appVersion);
 });

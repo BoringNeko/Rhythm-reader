@@ -128,6 +128,15 @@ async function route(service, req) {
         else service.logger.log('warn', result.error);
         return result;
       }
+      if (action === 'catalog/clear-covers') {
+        const input = await body(req);
+        const plugin = service.game(get('game') ?? input.game);
+        const cleared = plugin.clearCovers
+          ? await plugin.clearCovers()
+          : { clearedCount: 0, freedBytes: 0, remainingCount: 0, remainingBytes: 0 };
+        service.logger.log('info', '已清理曲绘缓存 ' + cleared.clearedCount + ' 项');
+        return { ok: true, ...cleared };
+      }
       if (['start', 'stop', 'reconnect', 'import-legacy'].includes(action)) return service.control(action, await body(req));
     }
   }

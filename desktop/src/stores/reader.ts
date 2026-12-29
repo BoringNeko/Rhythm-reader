@@ -3,7 +3,9 @@ import { defineStore } from 'pinia';
 import { ApiError, ServiceClient, resolveApiBaseUrl, saveApiBaseUrl } from '@/api/client';
 import {
   getDesktopServiceInfo,
+  isTauriRuntime,
   listenDesktopEvents,
+  openAppDirectory,
   syncTrayState,
   syncWindowClosePolicy,
   type DesktopServiceInfo,
@@ -13,6 +15,8 @@ import type {
   CaptureSourceConfig,
   CatalogSong,
   CatalogSyncResult,
+  ClearCoverCacheResult,
+  CoverCacheStats,
   EnvironmentReport,
   LegacyImportResult,
   LogsResponse,
@@ -349,8 +353,14 @@ export const useReaderStore = defineStore('reader', () => {
   const logsLoading = ref(false);
   const environment = ref<EnvironmentReport | null>(null);
   const environmentLoading = ref(false);
+  const coverCache = ref<CoverCacheStats | null>(null);
+  const coverCacheBusy = ref(false);
+  const coverCacheResult = ref<ClearCoverCacheResult | null>(null);
+  const directoryError = ref<string | null>(null);
   const importBusy = ref(false);
   const importResult = ref<LegacyImportResult | null>(null);
+
+  const isDesktopRuntime = computed(() => isTauriRuntime());
 
   const demoMode = ref<string | null>(new URLSearchParams(window.location.search).get('demo'));
 
@@ -845,6 +855,62 @@ export const useReaderStore = defineStore('reader', () => {
     }
   }
 
+  async function loadCoverCacheStats() {
+    if (demoMode.value) {
+      coverCache.value = { count: 12, bytes: 3145728 };
+      return;
+    }
+    try {
+      const summary = await client.getCatalogSummary(activeGameId.value);
+      coverCache.value = summary.coverCache ?? { count: summary.withCovers ?? 0, bytes: 0 };
+    } catch {
+      coverCache.value = null;
+    }
+  }
+
+  async function clearCoverCache() {
+    if (demoMode.value) {
+      const prev = coverCache.value ?? { count: 0, bytes: 0 };
+      coverCache.value = { count: 0, bytes: 0 };
+      coverCacheResult.value = {
+        ok: true,
+        clearedCount: prev.count,
+        freedBytes: prev.bytes,
+        remainingCount: 0,
+        remainingBytes: 0,
+      };
+      return;
+    }
+    coverCacheBusy.value = true;
+    coverCacheResult.value = null;
+    try {
+      const res = await client.clearCoverCache(activeGameId.value);
+      coverCache.value = { count: res.remainingCount, bytes: res.remainingBytes };
+      coverCacheResult.value = res;
+      await Promise.all([loadCatalog(), loadLogs()]);
+    } catch (err) {
+      coverCacheResult.value = {
+        ok: false,
+        clearedCount: 0,
+        freedBytes: 0,
+        remainingCount: coverCache.value?.count ?? 0,
+        remainingBytes: coverCache.value?.bytes ?? 0,
+        error: err instanceof Error ? err.message : '曲绘缓存清理失败',
+      };
+    } finally {
+      coverCacheBusy.value = false;
+    }
+  }
+
+  async function openDirectory(target: 'data' | 'logs') {
+    directoryError.value = null;
+    try {
+      await openAppDirectory(target);
+    } catch (err) {
+      directoryError.value = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   async function importLegacyData(sourceDir: string) {
     const trimmed = sourceDir.trim();
     if (!trimmed) {
@@ -1011,6 +1077,11 @@ export const useReaderStore = defineStore('reader', () => {
     logsLoading,
     environment,
     environmentLoading,
+    coverCache,
+    coverCacheBusy,
+    coverCacheResult,
+    directoryError,
+    isDesktopRuntime,
     importBusy,
     importResult,
     demoMode,
@@ -1036,6 +1107,9 @@ export const useReaderStore = defineStore('reader', () => {
     syncCatalog,
     loadLogs,
     loadEnvironment,
+    loadCoverCacheStats,
+    clearCoverCache,
+    openDirectory,
     importLegacyData,
     setApiEndpoint,
     syncPreviewState,

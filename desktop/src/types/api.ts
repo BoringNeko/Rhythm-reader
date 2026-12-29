@@ -175,6 +175,31 @@ export interface CatalogSong {
   coverUrl?: string | null;
 }
 
+export interface CoverCacheStats {
+  count: number;
+  bytes: number;
+}
+
+export interface CatalogSummary {
+  count: number;
+  withNotes: number;
+  withDuration: number;
+  withCovers: number;
+  withHashes: number;
+  coverCache?: CoverCacheStats;
+  syncing: boolean;
+  lastSyncAt?: number | null;
+}
+
+export interface ClearCoverCacheResult {
+  ok: boolean;
+  clearedCount: number;
+  freedBytes: number;
+  remainingCount: number;
+  remainingBytes: number;
+  error?: string | null;
+}
+
 export interface CatalogSyncResult {
   ok: boolean;
   count: number;

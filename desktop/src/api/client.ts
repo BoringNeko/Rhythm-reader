@@ -2,7 +2,9 @@ import type {
   AppConfig,
   CaptureSourceConfig,
   CatalogSong,
+  CatalogSummary,
   CatalogSyncResult,
+  ClearCoverCacheResult,
   EnvironmentReport,
   LegacyImportResult,
   LogsResponse,
@@ -140,6 +142,19 @@ export class ServiceClient {
 
   syncCatalog(game = 'phigros'): Promise<CatalogSyncResult> {
     return this.request<CatalogSyncResult>('/api/v1/catalog/sync', {
+      method: 'POST',
+      body: JSON.stringify({ game }),
+    });
+  }
+
+  getCatalogSummary(game = 'phigros'): Promise<CatalogSummary> {
+    const params = new URLSearchParams({ summary: '1' });
+    if (game) params.set('game', game);
+    return this.request<CatalogSummary>(`/api/v1/catalog?${params.toString()}`);
+  }
+
+  clearCoverCache(game = 'phigros'): Promise<ClearCoverCacheResult> {
+    return this.request<ClearCoverCacheResult>('/api/v1/catalog/clear-covers', {
       method: 'POST',
       body: JSON.stringify({ game }),
     });

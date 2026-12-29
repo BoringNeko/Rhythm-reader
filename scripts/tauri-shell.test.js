@@ -12,7 +12,8 @@ const { promisify } = require('node:util');
 const { setTimeout: delay } = require('node:timers/promises');
 
 const root = path.resolve(__dirname, '..');
-const zip = path.join(root, 'dist/Rhythm-Reader-1.0.1-dev-win-x64.zip');
+const appVersion = require('../package.json').version;
+const zip = path.join(root, 'dist/Rhythm-Reader-' + appVersion + '-win-x64.zip');
 const systemRoot = process.env.SystemRoot || 'C:\\Windows';
 const powershell = path.join(systemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe');
 const systemPath = [path.join(systemRoot, 'System32'), systemRoot].join(';');
@@ -79,7 +80,7 @@ async function ready(base, expectedPid) {
     }
     assert.equal(status.service, 'rhythm-reader');
     assert.equal(status.protocolVersion, 1);
-    assert.equal(status.version, '1.0.1-dev');
+    assert.equal(status.version, appVersion);
     assert.ok(Number.isSafeInteger(status.pid) && status.pid > 0);
     if (expectedPid !== undefined) assert.equal(status.pid, expectedPid);
     return status;
@@ -426,7 +427,7 @@ test('Release Tauri 原生壳：隔离的 Windows x64 实机集成', { timeout: 
 
       await suiteTest.test('A：发布清单与 x64 GUI PE 二进制', async () => {
         assert.equal(manifest.desktopShell, 'tauri');
-        assert.equal(manifest.appVersion, '1.0.1-dev');
+        assert.equal(manifest.appVersion, appVersion);
         const pe = fs.readFileSync(suite.exe);
         assert.ok(pe.length >= 64);
         assert.equal(pe.toString('ascii', 0, 2), 'MZ');
