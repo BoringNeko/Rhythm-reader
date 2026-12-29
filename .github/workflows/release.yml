@@ -1,0 +1,119 @@
+name: Release Windows Portable
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Build and upload workflow artifact without publishing a GitHub Release
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build Windows x64 Portable ZIP
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - name: Setup Rust MSVC
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: desktop/src-tauri -> target
+
+      - name: Verify version synchronization
+        id: version
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $rootVer = (Get-Content -Raw 'package.json' | ConvertFrom-Json).version
+          $desktopVer = (Get-Content -Raw 'desktop/package.json' | ConvertFrom-Json).version
+          $tauriVer = (Get-Content -Raw 'desktop/src-tauri/tauri.conf.json' | ConvertFrom-Json).version
+          $cargoText = Get-Content -Raw 'desktop/src-tauri/Cargo.toml'
+          if ($cargoText -notmatch '(?m)^version\s*=\s*"([^"]+)"') { throw 'Missing version in Cargo.toml' }
+          $cargoVer = $Matches[1]
+          if (@($rootVer, $desktopVer, $tauriVer, $cargoVer | Select-Object -Unique).Count -ne 1) {
+            throw "Version mismatch: package.json=$rootVer, desktop/package.json=$desktopVer, tauri.conf.json=$tauriVer, Cargo.toml=$cargoVer"
+          }
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tagVer = $env:GITHUB_REF_NAME -replace '^v', ''
+            if ($tagVer -ne $rootVer) {
+              throw "Tag $env:GITHUB_REF_NAME does not match package version $rootVer"
+            }
+          }
+          $isPrerelease = if ($rootVer -match '-') { 'true' } else { 'false' }
+          "version=$rootVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "tag=v$rootVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "prerelease=$isPrerelease" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Install desktop dependencies
+        run: npm --prefix desktop ci
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+
+      - name: Build Tauri Release executable
+        run: npm --prefix desktop run tauri build
+
+      - name: Build Windows x64 portable ZIP
+        run: npm run build:portable -- --skip-ui-build
+
+      - name: Run Node regression and portable package verification
+        run: node --test "plugins/**/*.test.js" "service/**/*.test.js" "scripts/m4-release.test.js" "scripts/benchmark.test.js"
+
+      - name: Generate SHA256SUMS.txt
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zipName = "Rhythm-Reader-$env:APP_VERSION-win-x64.zip"
+          $zipPath = Join-Path 'dist' $zipName
+          if (-not (Test-Path -LiteralPath $zipPath)) { throw "Missing artifact: $zipPath" }
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()
+          "$hash  $zipName" | Set-Content -LiteralPath 'dist/SHA256SUMS.txt' -Encoding ascii
+
+      - name: Upload portable package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Rhythm-Reader-${{ steps.version.outputs.version }}-win-x64
+          path: |
+            dist/Rhythm-Reader-${{ steps.version.outputs.version }}-win-x64.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.version.outputs.prerelease }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zipPath = "dist/Rhythm-Reader-$env:APP_VERSION-win-x64.zip"
+          $sumPath = 'dist/SHA256SUMS.txt'
+          $args = @('release', 'create', $env:RELEASE_TAG, $zipPath, $sumPath,
+            '--verify-tag', '--title', "Rhythm Reader $env:RELEASE_TAG", '--generate-notes')
+          if ($env:IS_PRERELEASE -eq 'true') { $args += '--prerelease' }
+          & gh @args

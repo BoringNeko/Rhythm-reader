@@ -594,7 +594,7 @@ test('M4 ZIP：发布清单无开发/用户数据，中文空格路径用包内 
   const files = extracted.filter(name => fs.statSync(path.join(packageDir, name)).isFile()).map(name => name.split(path.sep).join('/'));
   assert.deepEqual(files.sort(), names.filter(name => !name.endsWith('/')).sort());
   const manifest = JSON.parse(fs.readFileSync(path.join(packageDir, 'version-manifest.json'), 'utf8'));
-  assert.equal(manifest.appVersion, '1.0.0');
+  assert.equal(manifest.appVersion, '1.0.1-dev');
   assert.equal(manifest.platform, 'win32-x64');
   assert.equal(manifest.protocolVersion, 1);
   assert.deepEqual(manifest.plugins.map(plugin => plugin.id), ['phigros']);
@@ -646,7 +646,7 @@ test('M4 ZIP：发布清单无开发/用户数据，中文空格路径用包内 
   const status = await api(ready.url, 'status');
   assert.equal(status.service, 'rhythm-reader');
   assert.equal(status.pid, child.pid);
-  assert.equal(status.version, '1.0.0');
+  assert.equal(status.version, '1.0.1-dev');
   const diagnostics = await api(ready.url, 'environment');
   assertEnvironment(diagnostics, dataDir);
   const worker = diagnostics.checks.find(check => check.id === 'worker');

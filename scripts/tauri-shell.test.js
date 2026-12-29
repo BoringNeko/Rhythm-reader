@@ -12,7 +12,7 @@ const { promisify } = require('node:util');
 const { setTimeout: delay } = require('node:timers/promises');
 
 const root = path.resolve(__dirname, '..');
-const zip = path.join(root, 'dist/Rhythm-Reader-1.0.0-win-x64.zip');
+const zip = path.join(root, 'dist/Rhythm-Reader-1.0.1-dev-win-x64.zip');
 const systemRoot = process.env.SystemRoot || 'C:\\Windows';
 const powershell = path.join(systemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe');
 const systemPath = [path.join(systemRoot, 'System32'), systemRoot].join(';');
@@ -79,7 +79,7 @@ async function ready(base, expectedPid) {
     }
     assert.equal(status.service, 'rhythm-reader');
     assert.equal(status.protocolVersion, 1);
-    assert.equal(status.version, '1.0.0');
+    assert.equal(status.version, '1.0.1-dev');
     assert.ok(Number.isSafeInteger(status.pid) && status.pid > 0);
     if (expectedPid !== undefined) assert.equal(status.pid, expectedPid);
     return status;
@@ -101,6 +101,7 @@ using System.Runtime.InteropServices;
 public class RrWindow {
   public long hwnd; public uint pid; public string title;
   public bool visible; public bool foreground;
+  public long iconBig; public long iconSmall;
 }
 public static class RrNative {
   public delegate bool EnumProc(IntPtr hwnd, IntPtr state);
@@ -110,6 +111,11 @@ public static class RrNative {
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll", SetLastError=true)] static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr hwnd, uint msg, IntPtr wp, IntPtr lp);
+  [DllImport("shell32.dll", CharSet=CharSet.Unicode)] static extern uint ExtractIconEx(string file, int index, IntPtr[] large, IntPtr[] small, uint count);
+  public static uint IconCount(string file) {
+    return ExtractIconEx(file, -1, null, null, 0);
+  }
   public static RrWindow[] Windows(uint wanted) {
     var found = new List<RrWindow>();
     EnumWindows((hwnd, state) => {
@@ -118,7 +124,9 @@ public static class RrNative {
         var title = new StringBuilder(1024); GetWindowText(hwnd, title, title.Capacity);
         if (title.ToString() == "Rhythm Reader") found.Add(new RrWindow {
           hwnd=hwnd.ToInt64(), pid=pid, title=title.ToString(),
-          visible=IsWindowVisible(hwnd), foreground=GetForegroundWindow()==hwnd });
+          visible=IsWindowVisible(hwnd), foreground=GetForegroundWindow()==hwnd,
+          iconBig=SendMessage(hwnd, 0x007F, new IntPtr(1), IntPtr.Zero).ToInt64(),
+          iconSmall=SendMessage(hwnd, 0x007F, IntPtr.Zero, IntPtr.Zero).ToInt64() });
       }
       return true;
     }, IntPtr.Zero);
@@ -150,6 +158,7 @@ while ($null -ne ($line = [Console]::ReadLine())) {
         })
       }
       'windows' { $value = @([RrNative]::Windows([uint32]$q.pid)) }
+      'iconCount' { $value = [int][RrNative]::IconCount([string]$q.path) }
       'close' { [RrNative]::Close([uint32]$q.pid, [long]$q.hwnd); $value = $true }
       'kill' {
         $p = Get-Process -Id ([int]$q.pid) -ErrorAction SilentlyContinue
@@ -415,9 +424,9 @@ test('Release Tauri 原生壳：隔离的 Windows x64 实机集成', { timeout: 
       const suite = { dir, packageDir, exe: path.join(packageDir, 'Rhythm Reader.exe'),
         node: path.join(packageDir, 'runtime/node/node.exe'), native: await nativeHelper(suiteTest, dir, env) };
 
-      await suiteTest.test('A：发布清单与 x64 GUI PE 二进制', () => {
+      await suiteTest.test('A：发布清单与 x64 GUI PE 二进制', async () => {
         assert.equal(manifest.desktopShell, 'tauri');
-        assert.equal(manifest.appVersion, '1.0.0');
+        assert.equal(manifest.appVersion, '1.0.1-dev');
         const pe = fs.readFileSync(suite.exe);
         assert.ok(pe.length >= 64);
         assert.equal(pe.toString('ascii', 0, 2), 'MZ');
@@ -428,6 +437,9 @@ test('Release Tauri 原生壳：隔离的 Windows x64 实机集成', { timeout: 
         assert.ok(pe.readUInt16LE(offset + 20) >= 70);
         assert.equal(pe.readUInt16LE(offset + 24), 0x20b, 'PE32+');
         assert.equal(pe.readUInt16LE(offset + 24 + 68), 2, 'IMAGE_SUBSYSTEM_WINDOWS_GUI');
+        const workerExe = path.join(suite.packageDir, manifest.worker.path);
+        assert.ok((await suite.native('iconCount', { path: suite.exe })) >= 1, 'Rhythm Reader.exe 应嵌入应用图标');
+        assert.ok((await suite.native('iconCount', { path: workerExe })) >= 1, 'WindowWorker.exe 应嵌入应用图标');
       });
 
       await suiteTest.test('B1：PATH 为空、端口 0、独立服务与包内 Node、仅正式插件、优雅停止', async b => {
@@ -509,7 +521,9 @@ test('Release Tauri 原生壳：隔离的 Windows x64 实机集成', { timeout: 
             await assertSingleService();
           }
           const visible = await windowState(suite, first, true);
-          c.diagnostic('主窗口已被普通二次启动显示，HWND ' + visible.hwnd);
+          assert.notEqual(visible.iconBig, 0, '主窗口 WM_GETICON(ICON_BIG) 必须非零');
+          assert.notEqual(visible.iconSmall, 0, '主窗口 WM_GETICON(ICON_SMALL) 必须非零');
+          c.diagnostic('主窗口已被普通二次启动显示，HWND ' + visible.hwnd + '，ICON_BIG=' + visible.iconBig + '，ICON_SMALL=' + visible.iconSmall);
           await until('WebView2 前端连接服务', async () => (await json(base, 'metrics')).connectedClients > 0);
           await suite.native('close', { pid: first.child.pid, hwnd: visible.hwnd });
           await stableWindow(suite, first, false);

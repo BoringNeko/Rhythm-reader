@@ -1,6 +1,7 @@
 mod launch;
 mod ownership;
 mod service_http;
+mod win_icon;
 
 use launch::{parse_launch_args_from, ServiceLaunch};
 use serde::{Deserialize, Serialize};
@@ -354,6 +355,10 @@ pub fn run() {
                 tray_builder = tray_builder.icon(icon);
             }
             let _tray = tray_builder.build(app)?;
+
+            if let Some(window) = app.get_webview_window("main") {
+                win_icon::apply_window_icon(&window);
+            }
 
             if show_on_start || app.state::<AppState>().service.lock().unwrap().last_visible {
                 show_main_window(app.handle());
