@@ -23,7 +23,7 @@ function identity(pid) {
       '}'
     ].join('\n');
     const output = execFileSync(exe, ['-NoProfile', '-NonInteractive', '-Command', script],
-      { encoding: 'utf8', timeout: 8000, windowsHide: true });
+      { encoding: 'utf8', timeout: 20000, windowsHide: true });
     if (!output.trim()) return null;
     const info = JSON.parse(output);
     info.args = Array.from(info.line?.matchAll(/"([^"]*)"|([^\s"]+)/g) ?? [], match => match[1] ?? match[2]);

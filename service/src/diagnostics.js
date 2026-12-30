@@ -57,7 +57,7 @@ async function ocr() {
   if (process.platform === 'win32') {
     try {
       const exe = path.join(system, 'WindowsPowerShell/v1.0/powershell.exe');
-      const { stdout } = await run(exe, ['-NoProfile', '-NonInteractive', '-Command', script], options);
+      const { stdout } = await run(exe, ['-NoProfile', '-NonInteractive', '-Command', script], { ...options, timeout: 20000 });
       tags = stdout.trim().split(/\s+/).filter(Boolean);
     } catch { /* Report an unavailable WinRT API like an empty language list. */ }
   }

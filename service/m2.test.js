@@ -66,9 +66,9 @@ async function fixture(t, seed = () => {}) {
     get service() { return app.service; },
     get base() { return 'http://127.0.0.1:' + app.server.address().port; },
     async reopen() { await shutdown(); await open(); },
-    request(route, { body, headers, ...options } = {}) {
+    request(route, { body, headers, timeout = 5000, ...options } = {}) {
       return httpFetch(context.base + '/api/v1/' + route, {
-        signal: AbortSignal.timeout(5000), ...options,
+        signal: AbortSignal.timeout(timeout), ...options,
         headers: { 'Content-Type': 'application/json', ...headers },
         body: body === undefined ? undefined : JSON.stringify(body)
       });
@@ -418,12 +418,12 @@ test('M2 config: failed atomic replacement preserves memory and disk and cleans 
 });
 
 test('M2 config: DPAPI password set, replace, reopen and clear expose only a boolean',
-  { timeout: 30000, skip: process.platform !== 'win32' && 'Windows DPAPI requires Windows' }, async t => {
+  { timeout: 60000, skip: process.platform !== 'win32' && 'Windows DPAPI requires Windows' }, async t => {
     const context = await fixture(t);
     const secrets = ['m2-fictional-password-测试-α', 'm2-replacement-password-✓'];
     let previousFile;
     for (const obsPassword of secrets) {
-      const result = await context.api('config', { method: 'PATCH', body: { obsPassword } });
+      const result = await context.api('config', { method: 'PATCH', body: { obsPassword }, timeout: 25000 });
       assert.deepEqual(result, { ...defaults, obsPasswordConfigured: true });
       assertPublicConfig(result, secrets);
       const file = path.join(context.dataDir, 'config.json');
@@ -445,7 +445,7 @@ test('M2 config: DPAPI password set, replace, reopen and clear expose only a boo
       assertPublicConfig(reopened, secrets);
       assert.equal((await context.service.config.obsOptions()).obsPassword, obsPassword);
     }
-    assert.deepEqual(await context.api('config', { method: 'PATCH', body: { obsPassword: '' } }), defaults);
+    assert.deepEqual(await context.api('config', { method: 'PATCH', body: { obsPassword: '' }, timeout: 25000 }), defaults);
     assert.equal(fs.existsSync(previousFile), false);
     assert.equal(fs.readdirSync(context.dataDir).some(name => name.endsWith('.dpapi')), false);
     const saved = JSON.parse(fs.readFileSync(path.join(context.dataDir, 'config.json'), 'utf8'));

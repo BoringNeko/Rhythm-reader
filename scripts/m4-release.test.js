@@ -180,7 +180,7 @@ function command(s, executable, args, env, cwd = s.dir) {
 
 async function stopScript(s, dataDir, env, expected = 0) {
   const proc = command(s, process.execPath, [path.join(root, 'scripts/stop-service.js'), '--data-dir', dataDir], env);
-  const result = await exited(proc);
+  const result = await exited(proc, 30000);
   assert.equal(result.code, expected, proc.stderr);
   assert.equal(result.signal, null);
   return proc;
@@ -376,13 +376,13 @@ test('M4 Worker：OBS 同帧输出候选，独立开关、缺库与源码模式�
     '$stream = [IO.MemoryStream]::new()',
     '$bmp.Save($stream,[Drawing.Imaging.ImageFormat]::Png)',
     '[Convert]::ToBase64String($stream.ToArray())', '$stream.Dispose()', '$bmp.Dispose()'
-  ].join('\n')], { windowsHide: true, timeout: 15000 });
+  ].join('\n')], { windowsHide: true, timeout: 30000 });
   const request = { cmd: 'analyze_base64', id: 1, img: stdout.trim(), opts: { scanJudges: true, scanLineColor: true } };
   async function observe(exe, overrides = {}, failure) {
     const env = { ...process.env, RHYTHM_READER_OPENCV: '1', RHYTHM_READER_OPENCV_DIGITS: '1',
       RHYTHM_READER_OPENCV_EFFECTS: '1', ...overrides };
     const proc = run(powershell, ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
-      path.join(root, 'plugins/phigros/ocr-worker.ps1'), exe], { env, cwd: s.dir, windowsHide: true, timeout: 20000 });
+      path.join(root, 'plugins/phigros/ocr-worker.ps1'), exe], { env, cwd: s.dir, windowsHide: true, timeout: 30000 });
     proc.child.stdin.end(JSON.stringify(request) + '\n{"cmd":"quit"}\n');
     const output = await proc;
     assert.equal(output.stderr, '');

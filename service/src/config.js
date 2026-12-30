@@ -82,7 +82,7 @@ function dpapi(operation, input) {
   ].join('\n');
   return new Promise((resolve, reject) => {
     const child = execFile(exe, ['-NoProfile', '-NonInteractive', '-Command', script],
-      { encoding: 'buffer', windowsHide: true, timeout: 10000 }, (error, output) => {
+      { encoding: 'buffer', windowsHide: true, timeout: 20000 }, (error, output) => {
         if (error || !output.length) reject(new Error('无法访问 Windows 用户凭据'));
         else resolve(output);
       });
